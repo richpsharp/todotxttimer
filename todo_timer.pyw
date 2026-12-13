@@ -2,21 +2,20 @@ from __future__ import annotations
 
 import ctypes
 from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+import json
 import math
 import os
+from pathlib import Path
+from queue import Empty, SimpleQueue
 import subprocess
 import sys
 import threading
-import json
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
-from pathlib import Path
-from datetime import date, datetime, timedelta
-from urllib import error, request
 import webbrowser
 
 from todo_core import (
-    AppConfig,
     ConfigStore,
     TodoFileChange,
     TodoFileShadow,
@@ -32,31 +31,19 @@ from todo_core import (
     normalize_sort_text,
     priority_sort_key,
     parse_timestamp,
-    parse_todo_line,
     serialize_todo_line,
     split_task_description_tags,
 )
+from todo_report import generate_openai_report, report_tasks_in_range
 
 APP_TITLE = "TodoTimerTXT"
 DEFAULT_IDLE_TIMEOUT_MINUTES = 10
 DEFAULT_CHECK_IN_INTERVAL_MINUTES = 0
 ACTIVE_WITHOUT_TIMER_SECONDS = 60
-REPORT_MODEL = "gpt-5-mini"
-OPENAI_RESPONSES_URL = "https://api.openai.com/v1/responses"
 UPDATE_REMOTE = "origin"
 UPDATE_BRANCH = "main"
 UPDATE_REMOTE_REF = f"{UPDATE_REMOTE}/{UPDATE_BRANCH}"
 EXTERNAL_TODO_CHECK_SECONDS = 60
-TREE_COLUMNS = (
-    "projects",
-    "done",
-    "priority",
-    "created",
-    "lastworked",
-    "spent",
-    "today",
-    "task",
-)
 TREE_COLUMN_LABELS = {
     "projects": "+ Tags",
     "done": "✔️",
@@ -67,6 +54,7 @@ TREE_COLUMN_LABELS = {
     "today": "☀️",
     "task": "Task",
 }
+TREE_COLUMNS = tuple(TREE_COLUMN_LABELS)
 TREE_COLUMN_OPTIONS = {
     "projects": (150, "w", False),
     "done": (20, "center", False),
@@ -93,12 +81,10 @@ _macos_core_graphics: ctypes.CDLL | None = None
 
 @dataclass(frozen=True, slots=True)
 class ShortcutSpec:
-    windows: tuple[str, ...]
-    mac: tuple[str, ...]
-    linux: tuple[str, ...]
-    windows_label: str
+    keys: tuple[str, ...]
+    mac_keys: tuple[str, ...]
+    label: str
     mac_label: str
-    linux_label: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,190 +96,102 @@ class FilterTerm:
 
 SHORTCUTS = {
     "open_file": ShortcutSpec(
-        windows=("<Control-o>",),
-        mac=("<Command-o>",),
-        linux=("<Control-o>",),
-        windows_label="Ctrl+O",
-        mac_label="Cmd+O",
-        linux_label="Ctrl+O",
+        ("<Control-o>",), ("<Command-o>",),
+        "Ctrl+O", "Cmd+O",
     ),
     "save_file": ShortcutSpec(
-        windows=("<Control-s>",),
-        mac=("<Command-s>",),
-        linux=("<Control-s>",),
-        windows_label="Ctrl+S",
-        mac_label="Cmd+S",
-        linux_label="Ctrl+S",
+        ("<Control-s>",), ("<Command-s>",),
+        "Ctrl+S", "Cmd+S",
     ),
     "reload_file": ShortcutSpec(
-        windows=("<F5>",),
-        mac=("<Command-r>", "<F5>"),
-        linux=("<F5>",),
-        windows_label="F5",
-        mac_label="Cmd+R",
-        linux_label="F5",
+        ("<F5>",), ("<Command-r>", "<F5>"),
+        "F5", "Cmd+R",
     ),
     "new_task": ShortcutSpec(
-        windows=("<Control-n>",),
-        mac=("<Command-n>",),
-        linux=("<Control-n>",),
-        windows_label="Ctrl+N",
-        mac_label="Cmd+N",
-        linux_label="Ctrl+N",
+        ("<Control-n>",), ("<Command-n>",),
+        "Ctrl+N", "Cmd+N",
     ),
     "submit_task": ShortcutSpec(
-        windows=("<Control-Return>",),
-        mac=("<Command-Return>", "<Control-Return>"),
-        linux=("<Control-Return>",),
-        windows_label="Ctrl+Enter",
-        mac_label="Cmd+Enter",
-        linux_label="Ctrl+Enter",
+        ("<Control-Return>",), ("<Command-Return>", "<Control-Return>"),
+        "Ctrl+Enter", "Cmd+Enter",
     ),
     "edit_task": ShortcutSpec(
-        windows=("<F2>",),
-        mac=("<Command-e>", "<F2>"),
-        linux=("<F2>",),
-        windows_label="F2",
-        mac_label="Cmd+E",
-        linux_label="F2",
+        ("<F2>",), ("<Command-e>", "<F2>"),
+        "F2", "Cmd+E",
     ),
     "append_note": ShortcutSpec(
-        windows=("<Control-Alt-a>", "<Control-Alt-A>"),
-        mac=("<Command-Shift-a>", "<Command-Shift-A>"),
-        linux=("<Control-Alt-a>", "<Control-Alt-A>"),
-        windows_label="Ctrl+Alt+A",
-        mac_label="Cmd+Shift+A",
-        linux_label="Ctrl+Alt+A",
+        ("<Control-Alt-a>", "<Control-Alt-A>"), ("<Command-Shift-a>", "<Command-Shift-A>"),
+        "Ctrl+Alt+A", "Cmd+Shift+A",
     ),
     "toggle_complete": ShortcutSpec(
-        windows=("x",),
-        mac=("x",),
-        linux=("x",),
-        windows_label="X",
-        mac_label="X",
-        linux_label="X",
+        ("x",), ("x",),
+        "X", "X",
     ),
     "delete_task": ShortcutSpec(
-        windows=("<Delete>",),
-        mac=("<BackSpace>", "<Delete>"),
-        linux=("<Delete>",),
-        windows_label="Del",
-        mac_label="Delete",
-        linux_label="Del",
+        ("<Delete>",), ("<BackSpace>", "<Delete>"),
+        "Del", "Delete",
     ),
     "toggle_timer": ShortcutSpec(
-        windows=("<Control-t>",),
-        mac=("<Command-t>",),
-        linux=("<Control-t>",),
-        windows_label="Ctrl+T",
-        mac_label="Cmd+T",
-        linux_label="Ctrl+T",
+        ("<Control-t>",), ("<Command-t>",),
+        "Ctrl+T", "Cmd+T",
     ),
     "adjust_time": ShortcutSpec(
-        windows=("<Control-Alt-t>", "<Control-Alt-T>"),
-        mac=("<Command-Option-t>", "<Command-Option-T>"),
-        linux=("<Control-Alt-t>", "<Control-Alt-T>"),
-        windows_label="Ctrl+Alt+T",
-        mac_label="Cmd+Option+T",
-        linux_label="Ctrl+Alt+T",
+        ("<Control-Alt-t>", "<Control-Alt-T>"), ("<Command-Option-t>", "<Command-Option-T>"),
+        "Ctrl+Alt+T", "Cmd+Option+T",
     ),
     "reallocate_time": ShortcutSpec(
-        windows=("<Control-Alt-r>", "<Control-Alt-R>"),
-        mac=("<Command-Shift-r>", "<Command-Shift-R>"),
-        linux=("<Control-Alt-r>", "<Control-Alt-R>"),
-        windows_label="Ctrl+Alt+R",
-        mac_label="Cmd+Shift+R",
-        linux_label="Ctrl+Alt+R",
+        ("<Control-Alt-r>", "<Control-Alt-R>"), ("<Command-Shift-r>", "<Command-Shift-R>"),
+        "Ctrl+Alt+R", "Cmd+Shift+R",
     ),
     "increase_priority": ShortcutSpec(
-        windows=("<Alt-Up>",),
-        mac=("<Command-Up>",),
-        linux=("<Alt-Up>",),
-        windows_label="Alt+Up",
-        mac_label="Cmd+Up",
-        linux_label="Alt+Up",
+        ("<Alt-Up>",), ("<Command-Up>",),
+        "Alt+Up", "Cmd+Up",
     ),
     "decrease_priority": ShortcutSpec(
-        windows=("<Alt-Down>",),
-        mac=("<Command-Down>",),
-        linux=("<Alt-Down>",),
-        windows_label="Alt+Down",
-        mac_label="Cmd+Down",
-        linux_label="Alt+Down",
+        ("<Alt-Down>",), ("<Command-Down>",),
+        "Alt+Down", "Cmd+Down",
     ),
     "clear_priority": ShortcutSpec(
-        windows=("<Alt-Left>", "<Alt-Right>"),
-        mac=("<Command-Left>", "<Command-Right>"),
-        linux=("<Alt-Left>", "<Alt-Right>"),
-        windows_label="Alt+Left / Alt+Right",
-        mac_label="Cmd+Left / Cmd+Right",
-        linux_label="Alt+Left / Alt+Right",
+        ("<Alt-Left>", "<Alt-Right>"), ("<Command-Left>", "<Command-Right>"),
+        "Alt+Left / Alt+Right", "Cmd+Left / Cmd+Right",
     ),
     "open_first_link": ShortcutSpec(
-        windows=("<Control-l>",),
-        mac=("<Command-l>",),
-        linux=("<Control-l>",),
-        windows_label="Ctrl+L",
-        mac_label="Cmd+L",
-        linux_label="Ctrl+L",
+        ("<Control-l>",), ("<Command-l>",),
+        "Ctrl+L", "Cmd+L",
     ),
     "debug_idle_timeout": ShortcutSpec(
-        windows=("<Control-Alt-Shift-b>", "<Control-Alt-Shift-B>"),
-        mac=("<Command-Option-Shift-b>", "<Command-Option-Shift-B>"),
-        linux=("<Control-Alt-Shift-b>", "<Control-Alt-Shift-B>"),
-        windows_label="Ctrl+Alt+Shift+B",
-        mac_label="Cmd+Option+Shift+B",
-        linux_label="Ctrl+Alt+Shift+B",
+        ("<Control-Alt-Shift-b>", "<Control-Alt-Shift-B>"),
+        ("<Command-Option-Shift-b>", "<Command-Option-Shift-B>"),
+        "Ctrl+Alt+Shift+B", "Cmd+Option+Shift+B",
     ),
 }
 
 
-def shortcut_platform() -> str:
-    if sys.platform == "darwin":
-        return "mac"
-    if sys.platform.startswith("win"):
-        return "windows"
-    return "linux"
-
-
 def shortcut_sequences(action: str) -> tuple[str, ...]:
-    return getattr(SHORTCUTS[action], shortcut_platform())
+    spec = SHORTCUTS[action]
+    return spec.mac_keys if sys.platform == "darwin" else spec.keys
 
 
 def shortcut_label(action: str) -> str:
-    return getattr(SHORTCUTS[action], f"{shortcut_platform()}_label")
+    spec = SHORTCUTS[action]
+    return spec.mac_label if sys.platform == "darwin" else spec.label
 
 
 def run_git_command(
     repo_path: Path,
     args: list[str],
 ) -> subprocess.CompletedProcess[str]:
-    """Runs a Git command inside the TodoTimerTXT worktree.
-
-    Args:
-        repo_path: Path inside the Git worktree.
-        args: Git arguments after the ``git`` executable. For example,
-            ``["fetch", "origin", "main"]``.
-
-    Returns:
-        Completed process containing text ``stdout`` and ``stderr``.
-
-    Raises:
-        RuntimeError: If Git is unavailable or returns a non-zero exit code.
-    """
+    """Run a bounded Git command with no terminal prompt."""
     repo = repo_path.resolve()
-    command = [
-        "git",
-        "-c",
-        f"safe.directory={repo.as_posix()}",
-        "-C",
-        str(repo),
-        *args,
-    ]
+    command = ["git", "-C", str(repo), *args]
     run_options: dict[str, object] = {
         "capture_output": True,
         "text": True,
         "check": False,
+        "timeout": 30,
+        "env": {**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        "encoding": "utf-8",
+        "errors": "replace",
     }
     if sys.platform.startswith("win"):
         run_options["creationflags"] = subprocess.CREATE_NO_WINDOW
@@ -301,6 +199,10 @@ def run_git_command(
         result = subprocess.run(command, **run_options)
     except FileNotFoundError as exc:
         raise RuntimeError("Git is not installed or is not on PATH.") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("Git timed out after 30 seconds.") from exc
+    except OSError as exc:
+        raise RuntimeError(f"Could not run Git. {exc}") from exc
     if result.returncode != 0:
         detail = (result.stderr or result.stdout).strip()
         command_text = "git " + " ".join(args)
@@ -312,16 +214,7 @@ def run_git_command(
 
 
 def app_window_title(repo_path: Path) -> str:
-    """Builds the main window title with the repository version timestamp.
-
-    Args:
-        repo_path: Path inside the Git worktree used to query the latest commit.
-
-    Returns:
-        The main window title in the form
-        ``"TodoTimerTXT version: YYYYMMDDHHMMSS"``. If Git cannot provide a
-        commit timestamp, returns ``"TodoTimerTXT version: unavailable"``.
-    """
+    """Use the local time of the latest commit when Git is available."""
     try:
         result = run_git_command(repo_path, ["log", "-1", "--format=%ct"])
     except RuntimeError:
@@ -329,7 +222,10 @@ def app_window_title(repo_path: Path) -> str:
     timestamp = result.stdout.strip()
     if not timestamp.isdigit():
         return f"{APP_TITLE} version: unavailable"
-    version = datetime.fromtimestamp(int(timestamp)).strftime("%Y%m%d%H%M%S")
+    try:
+        version = datetime.fromtimestamp(int(timestamp)).strftime("%Y%m%d%H%M%S")
+    except (OSError, OverflowError, ValueError):
+        return f"{APP_TITLE} version: unavailable"
     return f"{APP_TITLE} version: {version}"
 
 
@@ -380,27 +276,13 @@ class ToolTip:
         self.tip_window = None
 
 
-@dataclass(slots=True)
-class ReportTask:
-    item: TodoItem
-    status: str
-    source: str
-    activity_date: str
-
-
 @dataclass(frozen=True, slots=True)
 class UpdateCheckResult:
-    update_available: bool
+    revision: str = ""
     error_message: str = ""
 
 
 def center_dialog_on_master(dialog: tk.Toplevel, master: tk.Misc) -> None:
-    """Positions a dialog in the visible screen area around its parent.
-
-    Args:
-        dialog: Toplevel window to position.
-        master: Parent widget used as the centering reference.
-    """
     dialog.update_idletasks()
     master.update_idletasks()
 
@@ -436,16 +318,7 @@ def activate_modal_dialog(
     focus_widget: tk.Widget | None = None,
     min_width: int | None = None,
 ) -> None:
-    """Requests a visible, focused, locally modal Toplevel without blocking.
-
-    Args:
-        dialog: Toplevel window that should become modal.
-        master: Parent widget used for ownership and positioning.
-        focus_widget: Optional child widget that should receive keyboard focus.
-            When omitted, the dialog itself receives focus.
-        min_width: Optional minimum width in pixels. The final minimum width is
-            the larger of this value and the dialog's requested width.
-    """
+    """Defer the local grab until the window maps to avoid hanging startup."""
     master_window = master.winfo_toplevel()
     try:
         master_window.deiconify()
@@ -494,11 +367,6 @@ def activate_modal_dialog(
 
 
 def close_modal_dialog(dialog: tk.Toplevel) -> None:
-    """Releases a local Tk grab before destroying a modal dialog.
-
-    Args:
-        dialog: Toplevel window that may currently own the local input grab.
-    """
     try:
         dialog.grab_release()
     except tk.TclError:
@@ -594,15 +462,6 @@ class IdleTimerDialog(tk.Toplevel):
 
 class ActiveWithoutTimerDialog(tk.Toplevel):
     def __init__(self, master: tk.Misc):
-        """Builds the active-without-timer reminder modal.
-
-        Args:
-            master: Parent Tk widget used for modal ownership and centering.
-
-        Attributes:
-            result: Either ``"start_timer"`` or ``"quit"`` after the dialog
-                closes.
-        """
         super().__init__(master)
         self.title("No timer running")
         self.resizable(False, False)
@@ -641,12 +500,6 @@ class ActiveWithoutTimerDialog(tk.Toplevel):
         activate_modal_dialog(self, master)
 
     def _finish(self, result: str) -> None:
-        """Stores the selected action and closes the modal.
-
-        Args:
-            result: Dialog action identifier. Expected values are
-                ``"start_timer"`` and ``"quit"``.
-        """
         self.result = result
         close_modal_dialog(self)
 
@@ -796,7 +649,7 @@ class ReportDateDialog(tk.Toplevel):
         self.today = today
         self.start_var = tk.StringVar()
         self.end_var = tk.StringVar()
-        self.month_var = tk.StringVar(value=today.strftime("%B"))
+        self.month_var = tk.StringVar(value=self.MONTHS[today.month - 1][0])
         self.year_var = tk.IntVar(value=today.year)
 
         body = ttk.Frame(self, padding=14)
@@ -874,9 +727,15 @@ class ReportDateDialog(tk.Toplevel):
         ttk.Entry(body, textvariable=self.end_var, width=18).grid(
             row=3, column=1, sticky="w", pady=(0, 8)
         )
-        ttk.Label(body, text="Use YYYY-MM-DD").grid(
-            row=4, column=1, sticky="w", pady=(0, 10)
-        )
+        ttk.Label(
+            body,
+            text=(
+                "Use YYYY-MM-DD. Generate sends matching tasks from the archive "
+                "and the open list to OpenAI, including notes, links, tags, "
+                "activity dates and lifetime time totals."
+            ),
+            wraplength=370,
+        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(0, 10))
 
         button_row = ttk.Frame(body)
         button_row.grid(row=5, column=0, columnspan=2, sticky="e")
@@ -925,7 +784,7 @@ class ReportDateDialog(tk.Toplevel):
             year = int(self.year_var.get())
         except (TypeError, tk.TclError, ValueError):
             year = None
-        if month is None or year is None or year < 1:
+        if month is None or year is None or not 1 <= year <= 9999:
             messagebox.showerror(
                 APP_TITLE,
                 "Choose a valid month and year.",
@@ -935,13 +794,13 @@ class ReportDateDialog(tk.Toplevel):
         return year, month
 
     def set_month_range(self, year: int, month: int) -> None:
-        self.month_var.set(date(year, month, 1).strftime("%B"))
+        self.month_var.set(self.MONTHS[month - 1][0])
         self.year_var.set(year)
         self.set_range(date(year, month, 1), self.last_day_of_month(year, month))
 
     def set_range(self, start_date: date, end_date: date) -> None:
-        self.start_var.set(start_date.strftime("%Y-%m-%d"))
-        self.end_var.set(end_date.strftime("%Y-%m-%d"))
+        self.start_var.set(start_date.isoformat())
+        self.end_var.set(end_date.isoformat())
 
     @staticmethod
     def last_day_of_month(year: int, month: int) -> date:
@@ -983,7 +842,13 @@ class OpenAIKeyDialog(tk.Toplevel):
         body.grid(sticky="nsew")
         body.columnconfigure(0, weight=1)
 
-        ttk.Label(body, text="OpenAI API key").grid(
+        ttk.Label(
+            body,
+            text=(
+                "Saved keys are plain text in config.json. "
+                "Leave blank to use OPENAI_API_KEY."
+            ),
+        ).grid(
             row=0, column=0, sticky="w", pady=(0, 6)
         )
         entry = ttk.Entry(body, textvariable=self.key_var, width=72, show="*")
@@ -1026,7 +891,6 @@ class ReportResultDialog(tk.Toplevel):
         text = tk.Text(body, width=100, height=34, wrap="word")
         text.grid(row=0, column=0, sticky="nsew")
         text.insert("1.0", report_text)
-        text.configure(state="normal")
 
         scrollbar = ttk.Scrollbar(body, orient="vertical", command=text.yview)
         scrollbar.grid(row=0, column=1, sticky="ns")
@@ -1042,7 +906,7 @@ class ReportResultDialog(tk.Toplevel):
         ttk.Button(
             button_row,
             text="Copy",
-            command=lambda: self._copy_report(report_text),
+            command=lambda: self._copy_report(text.get("1.0", "end-1c")),
         ).pack(side="right", padx=(0, 8))
 
         self.bind("<Escape>", lambda event: self.destroy())
@@ -1116,7 +980,7 @@ def get_system_idle_seconds() -> int | None:
 
 class TaskDialog(tk.Toplevel):
     def __init__(
-        self, master: tk.Misc, title: str, item: TodoItem | None = None
+        self, master: tk.Misc, title: str, item: TodoItem
     ):
         super().__init__(master)
         self.title(title)
@@ -1126,29 +990,22 @@ class TaskDialog(tk.Toplevel):
 
         self.priority_var = tk.StringVar(value=item.priority or "")
         self.created_var = tk.StringVar(value=item.creation_date or "")
-        self.completed_var = tk.BooleanVar(
-            value=item.completed if item else False
-        )
+        self.completed_var = tk.BooleanVar(value=item.completed)
         self.completed_date_var = tk.StringVar(value=item.completion_date or "")
         self.time_spent_var = tk.StringVar(
-            value=format_duration(item.time_spent_seconds if item else 0)
+            value=format_duration(item.total_elapsed_seconds())
         )
         self.last_worked_var = tk.StringVar(
             value=(
                 item.last_worked_at.strftime("%Y-%m-%d-%H-%M-%S")
-                if item and item.last_worked_at
+                if item.last_worked_at
                 else ""
             )
         )
-        description_value = ""
-        project_tags: list[str] = []
-        if item:
-            description_value, project_tags = split_task_description_tags(
-                item.description
-            )
+        description_value, project_tags = split_task_description_tags(item.description)
         self.project_tags_var = tk.StringVar(value=" ".join(project_tags))
 
-        self.columnconfigure(1, weight=1)
+        self.columnconfigure(0, weight=1)
         self.rowconfigure(0, weight=1)
 
         body = ttk.Frame(self, padding=12)
@@ -1485,7 +1342,6 @@ class ReallocateTimeDialog(tk.Toplevel):
         self.resizable(True, True)
         self.transient(master)
         self.result: dict[str, object] | None = None
-        self.destination_items = destination_items
         self.destination_labels: dict[str, TodoItem] = {}
         self.active_seconds = max(0, active_seconds)
         self.amount_var = tk.StringVar(value="")
@@ -1615,14 +1471,13 @@ class ReallocateTimeDialog(tk.Toplevel):
 
     def add_minutes(self, minutes: int) -> None:
         value = self.amount_var.get().strip()
-        if not value:
-            current = 0
-        elif value.casefold() == "all":
+        if value.casefold() == "all":
             current = self.active_seconds
-        elif value.lstrip("-").isdigit():
-            current = max(0, int(value) * 60)
         else:
-            current = 0
+            try:
+                current = max(0, int(value) * 60)
+            except ValueError:
+                current = 0
         seconds = min(max(0, current + minutes * 60), self.active_seconds)
         self.amount_var.set(
             "ALL" if seconds == self.active_seconds else str(seconds // 60)
@@ -1679,6 +1534,7 @@ class ReallocateTimeDialog(tk.Toplevel):
 class TodoTimerApp:
     def __init__(self) -> None:
         self.root = tk.Tk()
+        self._closing = False
         self.repo_path = Path(__file__).resolve().parent
         self.root.title(app_window_title(self.repo_path))
         self.root.geometry("1180x720")
@@ -1708,20 +1564,17 @@ class TodoTimerApp:
         if not self.column_sort_column or not self.column_sort_direction:
             self.column_sort_column = ""
             self.column_sort_direction = ""
-        self.config.column_sort_column = self.column_sort_column
-        self.config.column_sort_direction = self.column_sort_direction
         self.idle_timeout_minutes = self._normalized_idle_timeout(
             self.config.idle_timeout_minutes
         )
-        self.config.idle_timeout_minutes = self.idle_timeout_minutes
         self.check_in_interval_minutes = self._normalized_check_in_interval(
             self.config.check_in_interval_minutes
         )
-        self.config.check_in_interval_minutes = self.check_in_interval_minutes
         self.last_app_activity_at = datetime.now()
         self.idle_dialog_open = False
         self.check_in_dialog_open = False
         self.update_check_running = False
+        self.report_running = False
         self.check_in_prompt_buckets: dict[str, int] = {}
         self.active_without_timer_started_at: datetime | None = None
         self.active_without_timer_prompt_open = False
@@ -1757,45 +1610,26 @@ class TodoTimerApp:
         if self.config.window_geometry:
             try:
                 self.root.geometry(self.config.window_geometry)
-            except Exception:
+            except tk.TclError:
                 pass
 
         last_file = self.config.last_file.strip()
         if last_file:
-            try:
-                self.open_file(last_file)
-            except Exception as exc:
-                self.status_var.set(f"Could not open saved file: {exc}")
+            self.open_file(last_file)
         self.update_connection_status()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.after(
-            250,
-            lambda: self.finish_startup_after_window_is_visible(
-                worked_today_date_changed
-            ),
+            250, self.finish_startup_after_window_is_visible, worked_today_date_changed
         )
 
     def finish_startup_after_window_is_visible(
         self,
         worked_today_date_changed: bool,
     ) -> None:
-        """Runs launch work that may show modal dialogs after the window maps.
-
-        Args:
-            worked_today_date_changed: Whether the worked-today date changed
-                during initial config loading and should be persisted.
-        """
+        """Delay timer recovery until the parent window can own a dialog."""
+        self.restore_daily_timers()
         self.recover_left_running_timer()
-        had_active_today_segments = bool(
-            self.config.worked_today_active_started_at
-        )
-        self.config.worked_today_active_started_at = {}
-        now = datetime.now()
-        self.roll_over_worked_today_if_date_changed(now)
-        running_items = self.store.running_items()
-        for item in running_items:
-            self.start_worked_today_segment(item, now)
-        if running_items or had_active_today_segments or worked_today_date_changed:
+        if self.store.running_items() or worked_today_date_changed:
             self.save_current_config()
 
         self._tick()
@@ -2153,9 +1987,8 @@ class TodoTimerApp:
         self.bind_tree_shortcut("delete_task", self.delete_selected)
         self.bind_tree_shortcut("increase_priority", self.increase_priority)
         self.bind_tree_shortcut("decrease_priority", self.decrease_priority)
-        self.bind_app_shortcut("clear_priority", self.clear_priority)
+        self.bind_tree_shortcut("clear_priority", self.clear_priority)
         self.bind_tree_shortcut("toggle_complete", self.toggle_complete_selected)
-        self.bind_tree_shortcut("adjust_time", self.adjust_time_selected)
         self.bind_tree_shortcut("toggle_timer", self.toggle_timer_selected)
         self.bind_app_shortcut("adjust_time", self.adjust_time_selected)
         self.bind_app_shortcut("reallocate_time", self.reallocate_time_selected)
@@ -2168,7 +2001,7 @@ class TodoTimerApp:
 
     def bind_app_shortcut(self, action: str, command) -> None:
         for sequence in shortcut_sequences(action):
-            self.root.bind_all(
+            self.root.bind(
                 sequence,
                 lambda event, command=command: command() or "break",
             )
@@ -2200,7 +2033,6 @@ class TodoTimerApp:
     def sync_config_from_state(self) -> None:
         self.config.last_file = self.path_var.get().strip()
         self.config.archive_file = self.archive_path_var.get().strip()
-        self.config.openai_api_key = self.config.openai_api_key.strip()
         self.config.project_filter = self.project_filter_var.get().strip()
         self.config.column_widths = self.current_tree_column_widths()
         self.config.window_geometry = self.root.geometry()
@@ -2215,8 +2047,8 @@ class TodoTimerApp:
         self.sync_config_from_state()
         try:
             self.config_store.save(self.config)
-        except Exception:
-            return
+        except OSError as exc:
+            self.status_var.set(f"Could not save settings. {exc}")
         self.update_connection_status()
 
     def external_todo_change_message(
@@ -2224,16 +2056,6 @@ class TodoTimerApp:
         change: TodoFileChange,
         action_text: str,
     ) -> str:
-        """Builds user-facing text for an external todo.txt change.
-
-        Args:
-            change: Detected difference between the current todo.txt file and
-                the app's last baseline copy.
-            action_text: Sentence describing what the current prompt can do.
-
-        Returns:
-            Message text suitable for a modal warning.
-        """
         task_diff = change.task_diff
         summary_parts = []
         if task_diff.modified_tasks:
@@ -2263,23 +2085,19 @@ class TodoTimerApp:
 
         detail_lines: list[str] = []
         for item in task_diff.modified_tasks[:3]:
-            if item.shadow_description == item.disk_description:
-                detail_lines.append(f"- Modified: {item.disk_description}")
+            if item.shadow_item.description == item.disk_item.description:
+                detail_lines.append(f"- Modified: {item.disk_item.description}")
             else:
                 detail_lines.append(
                     "- Modified: "
-                    f"{item.shadow_description} -> {item.disk_description}"
+                    f"{item.shadow_item.description} -> {item.disk_item.description}"
                 )
         for item in task_diff.added_tasks[:2]:
-            detail_lines.append(f"- Added: {item.disk_description}")
+            detail_lines.append(f"- Added: {item.description}")
         for item in task_diff.removed_tasks[:2]:
-            detail_lines.append(f"- Removed: {item.shadow_description}")
+            detail_lines.append(f"- Removed: {item.description}")
 
-        shown_details = (
-            len(task_diff.modified_tasks[:3])
-            + len(task_diff.added_tasks[:2])
-            + len(task_diff.removed_tasks[:2])
-        )
+        shown_details = len(detail_lines)
         total_details = (
             len(task_diff.modified_tasks)
             + len(task_diff.added_tasks)
@@ -2306,20 +2124,34 @@ class TodoTimerApp:
         """Stores the current todo.txt file as the external-change baseline."""
         if self.store.path is None:
             return
-        self.todo_shadow.write_baseline(self.store.path)
+        try:
+            self.todo_shadow.write_baseline(self.store.path, self.store.loaded_content)
+        except OSError as exc:
+            messagebox.showwarning(
+                APP_TITLE,
+                f"Could not save the baseline for the next launch.\n{exc}",
+                parent=self.root,
+            )
         self.next_external_todo_check_at = (
             datetime.now() + timedelta(seconds=EXTERNAL_TODO_CHECK_SECONDS)
         )
 
     def confirm_todo_save_target_is_current(self) -> bool:
-        """Confirms whether a save may overwrite externally changed todo.txt.
-
-        Returns:
-            True when the current app state may be saved. False when the user
-            reloaded from disk or canceled the save.
-        """
+        """Return False after a reload or cancellation."""
         self.ensure_file_loaded()
-        change = self.todo_shadow.detect_external_change(self.store.path)
+        if not self.store.path.exists():
+            recreate = messagebox.askyesno(
+                APP_TITLE,
+                f"The open file is missing. Recreate it?\n{self.store.path}",
+                parent=self.root,
+            )
+            if not recreate:
+                self.refresh_tree()
+                self.status_var.set("The file is missing. Changes are still unsaved.")
+            return recreate
+        change = self.todo_shadow.detect_external_change(
+            self.store.path, self.store.loaded_content
+        )
         if change is None:
             return True
         if self.accept_safe_external_time_change(change):
@@ -2338,12 +2170,12 @@ class TodoTimerApp:
             parent=self.root,
         )
         if choice is True:
-            self.store.load(change.todo_path)
-            self.accept_current_todo_file_as_baseline()
-            self.refresh_tree()
+            self.reload_external_change(change)
             self.status_var.set("Reloaded todo.txt after external changes.")
             return False
         if choice is False:
+            if self.store.path.read_text(encoding="utf-8-sig") != change.disk_content:
+                raise OSError("The file changed again. Review the latest changes and retry.")
             return True
         self.refresh_tree()
         self.status_var.set(
@@ -2352,41 +2184,54 @@ class TodoTimerApp:
         return False
 
     def accept_safe_external_time_change(self, change: TodoFileChange) -> bool:
-        """Accepts external time-only updates when local state is unchanged.
-
-        Args:
-            change: External todo.txt change detected against the shadow
-                baseline.
-
-        Returns:
-            True when the app reloaded the disk file and accepted it as the new
-            baseline. False when the change still requires a user prompt.
-        """
+        """Auto-reload lastworked only when no timer or pending local edit is at risk."""
         if self.store.running_items():
             return False
         if not self.todo_shadow.diff_can_auto_accept_without_merge_base(
             change.task_diff
         ):
             return False
-        if self.store.serialize_content() != change.shadow_content:
+        if self.store.has_unsaved_changes:
             return False
 
-        self.store.load(change.todo_path)
-        self.accept_current_todo_file_as_baseline()
-        self.refresh_tree()
+        self.reload_external_change(change)
         self.status_var.set("Accepted external time-only todo.txt change.")
         return True
 
-    def save_todo_file(self) -> bool:
-        """Saves todo.txt after checking for external file changes.
+    def reload_external_change(self, change: TodoFileChange) -> None:
+        self.store.load_content(change.todo_path, change.disk_content)
+        self.restore_daily_timers()
+        self.accept_current_todo_file_as_baseline()
+        self.refresh_tree()
 
-        Returns:
-            True when todo.txt was saved. False when saving was canceled or the
-            file was reloaded from disk instead.
-        """
-        if not self.confirm_todo_save_target_is_current():
+    def confirm_pending_edits(self) -> bool:
+        if not self.store.has_unsaved_changes:
+            return True
+        choice = messagebox.askyesnocancel(
+            APP_TITLE,
+            "Save your pending changes? Choose No to discard them or Cancel to stay.",
+            parent=self.root,
+        )
+        if choice is None:
             return False
-        self.store.save()
+        if not choice:
+            return True
+        try:
+            return self.save_todo_file()
+        except (OSError, ValueError) as exc:
+            messagebox.showerror(APP_TITLE, str(exc), parent=self.root)
+            return False
+
+    def save_todo_file(self) -> bool:
+        """Return False if a conflict led to cancellation or reload."""
+        try:
+            if not self.confirm_todo_save_target_is_current():
+                return False
+            self.store.save()
+        except (OSError, ValueError):
+            self.refresh_tree()
+            self.status_var.set("Changes are unsaved. Use Save to retry.")
+            raise
         self.accept_current_todo_file_as_baseline()
         return True
 
@@ -2396,13 +2241,16 @@ class TodoTimerApp:
             self.store.path is None
             or self.external_todo_change_prompt_open
             or datetime.now() < self.next_external_todo_check_at
+            or self.store.has_unsaved_changes
         ):
             return
 
         self.next_external_todo_check_at = (
             datetime.now() + timedelta(seconds=EXTERNAL_TODO_CHECK_SECONDS)
         )
-        change = self.todo_shadow.detect_external_change(self.store.path)
+        change = self.todo_shadow.detect_external_change(
+            self.store.path, self.store.loaded_content
+        )
         if change is None:
             return
         if self.accept_safe_external_time_change(change):
@@ -2419,9 +2267,7 @@ class TodoTimerApp:
                 parent=self.root,
             )
             if should_reload:
-                self.store.load(change.todo_path)
-                self.accept_current_todo_file_as_baseline()
-                self.refresh_tree()
+                self.reload_external_change(change)
                 self.status_var.set("Reloaded todo.txt after external changes.")
             else:
                 self.status_var.set(
@@ -2436,51 +2282,43 @@ class TodoTimerApp:
         now: datetime | None = None,
     ) -> bool:
         current = now or datetime.now()
-        today = current.strftime("%Y-%m-%d")
-        if self.config.worked_today_date != today:
-            self.config.worked_today_date = today
-            self.config.worked_today_seconds = {}
-            self.config.worked_today_active_started_at = {}
-            for item in self.store.running_items():
-                key = self.worked_today_task_signature(item)
-                self.config.worked_today_active_started_at[key] = (
-                    format_timestamp(current)
-                )
-            return True
+        today = current.date().isoformat()
+        if self.config.worked_today_date == today:
+            return False
 
-        raw_seconds = self.config.worked_today_seconds
-        cleaned_seconds: dict[str, int] = {}
-        if isinstance(raw_seconds, dict):
-            for key, value in raw_seconds.items():
-                if not isinstance(key, str) or isinstance(value, bool):
-                    continue
-                try:
-                    cleaned_seconds[key] = max(0, int(value))
-                except (TypeError, ValueError):
-                    continue
-        self.config.worked_today_seconds = cleaned_seconds
-
-        raw_timestamps = self.config.worked_today_active_started_at
-        cleaned_timestamps: dict[str, str] = {}
-        if isinstance(raw_timestamps, dict):
-            for key, value in raw_timestamps.items():
-                if not isinstance(key, str) or not isinstance(value, str):
-                    continue
-                try:
-                    parse_timestamp(value)
-                except TodoFormatError:
-                    continue
-                cleaned_timestamps[key] = value
-        self.config.worked_today_active_started_at = cleaned_timestamps
-        return False
+        self.config.worked_today_date = today
+        self.config.worked_today_seconds = {}
+        midnight = current.replace(hour=0, minute=0, second=0, microsecond=0)
+        self.config.worked_today_active_started_at = {
+            self.worked_today_task_signature(item): format_timestamp(
+                max(midnight, item.timer_started_at)
+            )
+            for item in self.store.running_items()
+        }
+        return True
 
     @staticmethod
     def worked_today_task_signature(item: TodoItem) -> str:
-        return json.dumps(
-            [item.creation_date or "", item.description],
-            ensure_ascii=True,
-            separators=(",", ":"),
-        )
+        return f"tid:{item.id}"
+
+    def migrate_daily_totals(self) -> None:
+        """Use a legacy description key only when it identifies a single task."""
+        totals = self.config.worked_today_seconds
+        starts = self.config.worked_today_active_started_at
+        if not any(key.startswith("[") for key in totals.keys() | starts.keys()):
+            return
+        matches: dict[str, list[TodoItem]] = {}
+        for item in self.store.items:
+            key = json.dumps(
+                [item.creation_date or "", item.description], separators=(",", ":")
+            )
+            matches.setdefault(key, []).append(item)
+        for old_key, items in matches.items():
+            if len(items) == 1:
+                new_key = self.worked_today_task_signature(items[0])
+                for values in (totals, starts):
+                    if old_key in values and new_key not in values:
+                        values[new_key] = values.pop(old_key)
 
     def current_worked_today_seconds(
         self,
@@ -2573,31 +2411,6 @@ class TodoTimerApp:
             now=now,
         )
 
-    def preserve_worked_today_totals_after_edit(
-        self,
-        previous_signature: str,
-        item: TodoItem,
-    ) -> None:
-        new_signature = self.worked_today_task_signature(item)
-        if previous_signature == new_signature:
-            return
-
-        old_seconds = self.config.worked_today_seconds.pop(previous_signature, 0)
-        if old_seconds:
-            self.config.worked_today_seconds[new_signature] = (
-                self.config.worked_today_seconds.get(new_signature, 0)
-                + old_seconds
-            )
-        old_started_at = self.config.worked_today_active_started_at.pop(
-            previous_signature,
-            None,
-        )
-        if (
-            old_started_at
-            and new_signature not in self.config.worked_today_active_started_at
-        ):
-            self.config.worked_today_active_started_at[new_signature] = old_started_at
-
     @staticmethod
     def normalized_tree_column_widths(raw_widths: object) -> dict[str, int]:
         if not isinstance(raw_widths, dict):
@@ -2634,17 +2447,31 @@ class TodoTimerApp:
         self.save_current_config()
         self._last_saved_column_widths = column_widths
 
+    def run_in_background(self, work, on_done) -> None:
+        """Only the Tk thread may present results, and only outside other dialogs."""
+        results = SimpleQueue()
+
+        def worker() -> None:
+            try:
+                results.put(work())
+            except Exception as exc:
+                results.put(exc)
+
+        def poll() -> None:
+            if self.root.grab_current() is None:
+                try:
+                    result = results.get_nowait()
+                except Empty:
+                    pass
+                else:
+                    on_done(result)
+                    return
+            self.root.after(150, poll)
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.root.after(150, poll)
+
     def check_for_updates(self, *, manual: bool = True) -> None:
-        """Starts a background update check against remote ``main``.
-
-        Args:
-            manual: When true, show "up to date" and error dialogs for a user
-                initiated check. Automatic startup checks only interrupt the
-                user when an update is available.
-
-        Git work runs on a background thread. Tkinter status updates and
-        dialogs are scheduled back onto the main event loop.
-        """
         if self.update_check_running:
             if manual:
                 messagebox.showinfo(
@@ -2654,33 +2481,25 @@ class TodoTimerApp:
                 )
             return
 
-        previous_status = self.status_var.get()
         self.update_check_running = True
-        self.status_var.set("Checking for updates...")
+        if manual:
+            self.status_var.set("Checking for updates...")
+        self.run_in_background(
+            self._check_for_updates_in_background,
+            lambda result: self._finish_update_check(result, manual=manual),
+        )
 
-        def worker() -> None:
-            result = self._check_for_updates_in_background()
-            try:
-                self.root.after(
-                    0,
-                    lambda: self._finish_update_check(
-                        result,
-                        manual=manual,
-                        previous_status=previous_status,
-                    ),
-                )
-            except (RuntimeError, tk.TclError):
-                pass
-
-        threading.Thread(target=worker, daemon=True).start()
+    def require_update_checkout(self) -> None:
+        root = run_git_command(self.repo_path, ["rev-parse", "--show-toplevel"])
+        if Path(root.stdout.strip()).resolve() != self.repo_path:
+            raise RuntimeError("Updates require the application's own Git checkout.")
+        branch = run_git_command(self.repo_path, ["branch", "--show-current"])
+        if branch.stdout.strip() != UPDATE_BRANCH:
+            raise RuntimeError(f"Updates are available only on the {UPDATE_BRANCH} branch.")
 
     def _check_for_updates_in_background(self) -> UpdateCheckResult:
-        """Runs update-check Git commands away from the Tk event loop."""
         try:
-            run_git_command(
-                self.repo_path,
-                ["rev-parse", "--is-inside-work-tree"],
-            )
+            self.require_update_checkout()
             run_git_command(self.repo_path, ["fetch", UPDATE_REMOTE, UPDATE_BRANCH])
             local_main = run_git_command(
                 self.repo_path,
@@ -2691,38 +2510,32 @@ class TodoTimerApp:
                 ["rev-parse", UPDATE_REMOTE_REF],
             ).stdout.strip()
             if local_main == remote_main:
-                return UpdateCheckResult(update_available=False)
+                return UpdateCheckResult()
 
             merge_base = run_git_command(
                 self.repo_path,
                 ["merge-base", UPDATE_BRANCH, UPDATE_REMOTE_REF],
             ).stdout.strip()
+            if merge_base == remote_main:
+                return UpdateCheckResult()
             if merge_base != local_main:
                 raise RuntimeError(
                     "Local main has diverged from origin/main, so "
                     "TodoTimerTXT cannot update automatically."
                 )
         except RuntimeError as exc:
-            return UpdateCheckResult(
-                update_available=False,
-                error_message=str(exc),
-            )
+            return UpdateCheckResult(error_message=str(exc))
 
-        return UpdateCheckResult(update_available=True)
+        return UpdateCheckResult(revision=remote_main)
 
     def _finish_update_check(
-        self,
-        result: UpdateCheckResult,
-        *,
-        manual: bool,
-        previous_status: str,
+        self, result: UpdateCheckResult | Exception, *, manual: bool
     ) -> None:
-        """Applies a completed update-check result on the Tk event loop."""
         self.update_check_running = False
-
+        if isinstance(result, Exception):
+            result = UpdateCheckResult(error_message=str(result))
         if result.error_message:
             if not manual:
-                self.status_var.set(previous_status)
                 return
             self.status_var.set("Could not check for updates.")
             messagebox.showerror(
@@ -2732,7 +2545,7 @@ class TodoTimerApp:
             )
             return
 
-        if not result.update_available:
+        if not result.revision:
             if manual:
                 self.status_var.set("TodoTimerTXT is up to date.")
                 messagebox.showinfo(
@@ -2740,8 +2553,6 @@ class TodoTimerApp:
                     "TodoTimerTXT is up to date.",
                     parent=self.root,
                 )
-            else:
-                self.status_var.set(previous_status)
             return
 
         self.status_var.set("Update available.")
@@ -2751,15 +2562,15 @@ class TodoTimerApp:
             "Update now? TodoTimerTXT will restart after the update.",
             parent=self.root,
         ):
-            self.install_update()
+            self.install_update(result.revision)
 
-    def install_update(self) -> None:
-        """Fast-forwards local ``main`` and restarts TodoTimerTXT.
-
-        Git and restart failures are reported to the user and kept inside this
-        event handler.
-        """
+    def install_update(self, revision: str) -> None:
         try:
+            if self.store.has_unsaved_changes or self.quick_add_var.get().strip():
+                raise RuntimeError("Finish your pending task edits before updating.")
+            if self.report_running:
+                raise RuntimeError("Wait for the current report before updating.")
+            self.require_update_checkout()
             tracked_changes = run_git_command(
                 self.repo_path,
                 ["status", "--porcelain", "--untracked-files=no"],
@@ -2777,11 +2588,7 @@ class TodoTimerApp:
 
             self.status_var.set("Updating TodoTimerTXT...")
             self.root.update_idletasks()
-            run_git_command(self.repo_path, ["switch", UPDATE_BRANCH])
-            run_git_command(
-                self.repo_path,
-                ["pull", "--ff-only", UPDATE_REMOTE, UPDATE_BRANCH],
-            )
+            run_git_command(self.repo_path, ["merge", "--ff-only", revision])
         except RuntimeError as exc:
             self.status_var.set("Update failed.")
             messagebox.showerror(
@@ -2796,6 +2603,7 @@ class TodoTimerApp:
         if sys.platform.startswith("win"):
             restart_options["creationflags"] = subprocess.CREATE_NO_WINDOW
         try:
+            self.save_close_state()
             subprocess.Popen([sys.executable, str(script_path)], **restart_options)
         except OSError as exc:
             self.status_var.set("Updated, but restart failed.")
@@ -2806,8 +2614,8 @@ class TodoTimerApp:
             )
             return
 
-        self.status_var.set("Updated TodoTimerTXT; restarting...")
-        self.on_close()
+        self._closing = True
+        self.root.destroy()
 
     def show_about(self) -> None:
         messagebox.showinfo(
@@ -2829,7 +2637,7 @@ class TodoTimerApp:
                 f"  {shortcut_label('reallocate_time')} reallocate active time\n"
                 f"  {shortcut_label('append_note')} append note\n"
                 f"  {shortcut_label('open_first_link')} open first link\n"
-                "  Tools > Generate report creates an OpenAI summary from archive.txt\n"
+                "  Reports include matching archive and open tasks.\n"
             ),
             parent=self.root,
         )
@@ -2872,16 +2680,30 @@ class TodoTimerApp:
         self,
         title: str,
         initialfile: str,
-        overwrite: bool = True,
+        allow_existing: bool = False,
     ) -> str:
         path = filedialog.asksaveasfilename(
             title=title,
             defaultextension=".txt",
             initialfile=initialfile,
             filetypes=self.text_filetypes(),
+            confirmoverwrite=False,
         )
-        if path and (overwrite or not Path(path).exists()):
-            Path(path).write_text("", encoding="utf-8")
+        if not path:
+            return ""
+        try:
+            Path(path).touch(exist_ok=False)
+        except FileExistsError:
+            if not allow_existing:
+                messagebox.showerror(
+                    APP_TITLE,
+                    "That file already exists. Use Open to select it.",
+                    parent=self.root,
+                )
+                return ""
+        except OSError as exc:
+            messagebox.showerror(APP_TITLE, f"Could not create file.\n{exc}", parent=self.root)
+            return ""
         return path
 
     def set_archive_file(self, path: str) -> None:
@@ -2902,10 +2724,22 @@ class TodoTimerApp:
         self.status_var.set(f"Archive file set to {archive_path}")
 
     def open_file(self, path: str) -> None:
-        self.store.load(path)
+        if not self.confirm_pending_edits():
+            return
+        try:
+            external_change = self.todo_shadow.detect_external_change(path)
+            if external_change is None:
+                self.store.load(path)
+            else:
+                self.store.load_content(
+                    external_change.todo_path, external_change.disk_content
+                )
+        except (OSError, ValueError) as exc:
+            messagebox.showerror(APP_TITLE, f"Could not open {path}.\n{exc}", parent=self.root)
+            return
+        self.restore_daily_timers()
         self.path_var.set(str(Path(path)))
         self.config.last_file = str(Path(path))
-        external_change = self.todo_shadow.detect_external_change(self.store.path)
         config_save_error = None
         try:
             self.config_store.save(self.config)
@@ -2934,6 +2768,28 @@ class TodoTimerApp:
             self.status_var.set(
                 f"Loaded {len(self.store.items)} task(s) from {path}"
             )
+
+    def restore_daily_timers(self) -> None:
+        self.migrate_daily_totals()
+        now = datetime.now()
+        self.roll_over_worked_today_if_date_changed(now)
+        self.check_in_prompt_buckets.clear()
+        midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        try:
+            closed_at = parse_timestamp(self.config.last_closed_at)
+        except TodoFormatError:
+            closed_at = None
+        starts = self.config.worked_today_active_started_at
+        for item in self.store.items:
+            key = self.worked_today_task_signature(item)
+            if item.timer_started_at is None:
+                starts.pop(key, None)
+                continue
+            previous = parse_timestamp(starts.get(key))
+            start = max(
+                midnight, item.timer_started_at, closed_at or midnight, previous or midnight
+            )
+            starts[key] = format_timestamp(start)
 
     def recover_left_running_timer(self) -> None:
         if self.store.path is None:
@@ -2971,6 +2827,9 @@ class TodoTimerApp:
 
         try:
             if dialog.result == "stop_at_close":
+                self.config.worked_today_active_started_at.pop(
+                    self.worked_today_task_signature(item), None
+                )
                 self.store.stop_timer(item.id, now=closed_at)
                 if not self.save_todo_file():
                     return
@@ -2992,8 +2851,8 @@ class TodoTimerApp:
         self.config.last_closed_at = ""
         try:
             self.config_store.save(self.config)
-        except Exception:
-            pass
+        except OSError as exc:
+            self.status_var.set(f"Could not save settings. {exc}")
 
     def reload_file(self) -> None:
         if not self.store.path:
@@ -3008,6 +2867,7 @@ class TodoTimerApp:
         try:
             if not self.save_todo_file():
                 return
+            self.save_current_config()
             self.status_var.set(
                 f"Saved {len(self.store.items)} task(s) to {self.store.path}"
             )
@@ -3019,19 +2879,22 @@ class TodoTimerApp:
     def archive_completed_tasks(self) -> None:
         try:
             self.ensure_file_loaded()
-            archive_path = self.ensure_archive_file_loaded()
-            completed_count = sum(item.completed for item in self.store.items)
-            if completed_count == 0:
+            completed_keys = [
+                self.worked_today_task_signature(item)
+                for item in self.store.items if item.completed
+            ]
+            if not completed_keys:
                 messagebox.showinfo(
                     APP_TITLE,
                     "There are no completed tasks to archive.",
                     parent=self.root,
                 )
                 return
+            archive_path = self.ensure_archive_file_loaded()
             if not messagebox.askyesno(
                 APP_TITLE,
                 (
-                    f"Archive {completed_count} completed task(s) to:\n\n"
+                    f"Archive {len(completed_keys)} completed task(s) to:\n\n"
                     f"{archive_path}"
                 ),
                 parent=self.root,
@@ -3041,21 +2904,9 @@ class TodoTimerApp:
                 return
             archived_count = self.store.archive_completed(archive_path)
             self.accept_current_todo_file_as_baseline()
-            loaded_signatures = {
-                self.worked_today_task_signature(item)
-                for item in self.store.items
-            }
-            self.config.worked_today_seconds = {
-                signature: seconds
-                for signature, seconds in self.config.worked_today_seconds.items()
-                if signature in loaded_signatures
-            }
-            self.config.worked_today_active_started_at = {
-                signature: started_at
-                for signature, started_at
-                in self.config.worked_today_active_started_at.items()
-                if signature in loaded_signatures
-            }
+            for key in completed_keys:
+                self.config.worked_today_seconds.pop(key, None)
+                self.config.worked_today_active_started_at.pop(key, None)
             self.save_current_config()
             self.refresh_tree()
             self.update_connection_status()
@@ -3087,14 +2938,14 @@ class TodoTimerApp:
             )
 
     def generate_report(self) -> None:
-        if not self.config.openai_api_key.strip():
-            messagebox.showinfo(
-                APP_TITLE,
-                "Set your OpenAI key before generating a report.",
-                parent=self.root,
-            )
+        if self.report_running:
+            self.status_var.set("A report is already being generated.")
+            return
+        api_key = self.config.openai_api_key.strip() or os.getenv("OPENAI_API_KEY", "").strip()
+        if not api_key:
             self.configure_openai_key()
-            if not self.config.openai_api_key.strip():
+            api_key = self.config.openai_api_key.strip()
+            if not api_key:
                 return
 
         archive_path = self.archive_path_var.get().strip()
@@ -3125,9 +2976,7 @@ class TodoTimerApp:
         start_date, end_date = dialog.result
 
         try:
-            tasks = self.report_tasks_in_range(
-                archive_file, start_date, end_date
-            )
+            tasks = report_tasks_in_range(self.store, archive_file, start_date, end_date)
             if not tasks:
                 messagebox.showinfo(
                     APP_TITLE,
@@ -3138,211 +2987,26 @@ class TodoTimerApp:
                     parent=self.root,
                 )
                 return
-            self.status_var.set("Generating report with OpenAI...")
-            self.root.update_idletasks()
-            report = self.generate_openai_report(tasks, start_date, end_date)
-            ReportResultDialog(
-                self.root,
-                f"Report {start_date} to {end_date}",
-                report,
-            )
-            self.status_var.set(
-                f"Generated report for {len(tasks)} task(s)."
-            )
-        except Exception as exc:
-            messagebox.showerror(
-                APP_TITLE,
-                f"Could not generate report:\n{exc}",
-                parent=self.root,
-            )
-            self.status_var.set("Report generation failed.")
+        except (OSError, ValueError) as exc:
+            messagebox.showerror(APP_TITLE, f"Could not read tasks.\n{exc}", parent=self.root)
+            return
 
-    def report_tasks_in_range(
-        self,
-        archive_path: Path,
-        start_date: str,
-        end_date: str,
-    ) -> list[ReportTask]:
-        tasks = self.completed_archive_tasks_in_range(
-            archive_path, start_date, end_date
-        )
-        tasks.extend(self.active_todo_report_tasks_in_range(start_date, end_date))
-        return sorted(
-            tasks,
-            key=lambda task: (
-                task.activity_date,
-                task.status,
-                task.item.description.casefold(),
-            ),
-        )
-
-    def completed_archive_tasks_in_range(
-        self,
-        archive_path: Path,
-        start_date: str,
-        end_date: str,
-    ) -> list[ReportTask]:
-        tasks: list[ReportTask] = []
-        for index, line in enumerate(
-            archive_path.read_text(encoding="utf-8").splitlines()
-        ):
-            if not line.strip():
-                continue
-            item = parse_todo_line(line, line_index=index)
-            if (
-                item.completed
-                and item.completion_date
-                and start_date <= item.completion_date <= end_date
-            ):
-                tasks.append(
-                    ReportTask(
-                        item=item,
-                        status="completed",
-                        source="archive.txt",
-                        activity_date=item.completion_date,
-                    )
+        def show_result(result: str | Exception) -> None:
+            self.report_running = False
+            if isinstance(result, Exception):
+                messagebox.showerror(
+                    APP_TITLE, f"Could not generate report.\n{result}", parent=self.root
                 )
-        return tasks
+                self.status_var.set("Report generation failed.")
+                return
+            ReportResultDialog(self.root, f"Report {start_date} to {end_date}", result)
+            self.status_var.set(f"Generated report for {len(tasks)} task(s).")
 
-    def active_todo_report_tasks_in_range(
-        self,
-        start_date: str,
-        end_date: str,
-    ) -> list[ReportTask]:
-        tasks: list[ReportTask] = []
-        if self.store.path is None:
-            return tasks
-
-        for item in self.store.items:
-            if (
-                item.completed
-                and item.completion_date
-                and start_date <= item.completion_date <= end_date
-            ):
-                tasks.append(
-                    ReportTask(
-                        item=item,
-                        status="completed",
-                        source="todo.txt",
-                        activity_date=item.completion_date,
-                    )
-                )
-                continue
-
-            activity_date = self.in_progress_activity_date(
-                item, start_date, end_date
-            )
-            if activity_date is not None:
-                tasks.append(
-                    ReportTask(
-                        item=item,
-                        status="in progress",
-                        source="todo.txt",
-                        activity_date=activity_date,
-                    )
-                )
-        return tasks
-
-    def in_progress_activity_date(
-        self,
-        item: TodoItem,
-        start_date: str,
-        end_date: str,
-    ) -> str | None:
-        if item.completed:
-            return None
-
-        candidates: list[str] = []
-        if item.last_worked_at is not None:
-            candidates.append(item.last_worked_at.strftime("%Y-%m-%d"))
-        if item.timer_started_at is not None:
-            candidates.append(item.timer_started_at.strftime("%Y-%m-%d"))
-            today = self.today_string()
-            if start_date <= today <= end_date:
-                candidates.append(today)
-
-        in_range = [
-            candidate
-            for candidate in candidates
-            if start_date <= candidate <= end_date
-        ]
-        return max(in_range) if in_range else None
-
-    def generate_openai_report(
-        self,
-        tasks: list[ReportTask],
-        start_date: str,
-        end_date: str,
-    ) -> str:
-        completed_lines = self.format_report_task_lines(
-            [task for task in tasks if task.status == "completed"]
-        )
-        in_progress_lines = self.format_report_task_lines(
-            [task for task in tasks if task.status == "in progress"]
-        )
-        prompt = (
-            "Generate a concise work report from these todo.txt tasks.\n\n"
-            f"Date range: {start_date} through {end_date}\n"
-            f"Completed tasks:\n{completed_lines or '- None'}\n\n"
-            f"In-progress tasks worked during the date range:\n"
-            f"{in_progress_lines or '- None'}\n\n"
-            "Write a polished report with these sections:\n"
-            "1. Summary\n"
-            "2. Completed Work\n"
-            "3. In Progress\n"
-            "4. Themes and Progress\n"
-            "5. Follow-ups or Risks, if any\n"
-            "Keep it practical and grounded only in the task list."
-        )
-        payload = {
-            "model": REPORT_MODEL,
-            "instructions": (
-                "You write clear status reports from completed and in-progress "
-                "task lists. Do not invent facts that are not implied by the "
-                "tasks."
-            ),
-            "input": prompt,
-        }
-        data = json.dumps(payload).encode("utf-8")
-        req = request.Request(
-            OPENAI_RESPONSES_URL,
-            data=data,
-            headers={
-                "Authorization": f"Bearer {self.config.openai_api_key.strip()}",
-                "Content-Type": "application/json",
-            },
-            method="POST",
-        )
-        try:
-            with request.urlopen(req, timeout=60) as response:
-                response_data = json.loads(response.read().decode("utf-8"))
-        except error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"OpenAI API error {exc.code}: {detail}") from exc
-        except error.URLError as exc:
-            raise RuntimeError(f"Could not reach OpenAI API: {exc.reason}") from exc
-
-        output_text = response_data.get("output_text")
-        if isinstance(output_text, str) and output_text.strip():
-            return output_text.strip()
-
-        parts: list[str] = []
-        for item in response_data.get("output", []):
-            for content in item.get("content", []):
-                text = content.get("text")
-                if isinstance(text, str):
-                    parts.append(text)
-        report = "\n".join(parts).strip()
-        if not report:
-            raise RuntimeError("OpenAI response did not include report text.")
-        return report
-
-    def format_report_task_lines(self, tasks: list[ReportTask]) -> str:
-        return "\n".join(
-            f"- {task.activity_date}: {task.item.description} "
-            f"[{task.source}; {task.status}; "
-            f"tracked {format_duration(task.item.total_elapsed_seconds())}]"
-            for task in tasks
+        self.report_running = True
+        self.status_var.set("Generating report with OpenAI...")
+        self.run_in_background(
+            lambda: generate_openai_report(api_key, tasks, start_date, end_date),
+            show_result,
         )
 
     def quick_add(self) -> None:
@@ -3354,9 +3018,15 @@ class TodoTimerApp:
             item = self.store.add_from_text(text)
             if not item.creation_date and not item.completed:
                 item.creation_date = self.today_string()
-            if not self.save_todo_file():
-                return
-            self.quick_add_var.set("")
+            if item.timer_started_at:
+                self.restore_daily_timers()
+            try:
+                if not self.save_todo_file():
+                    return
+            finally:
+                # Keep the draft only if a reload actually discarded the addition.
+                if item in self.store.items:
+                    self.quick_add_var.set("")
             self.refresh_tree(select_item_id=item.id)
             self.tree.focus_set()
             self.status_var.set("Task added.")
@@ -3372,20 +3042,10 @@ class TodoTimerApp:
         item_id = selection[0]
         try:
             return self.store.get_by_id(item_id)
-        except Exception:
+        except KeyError:
             return None
 
     def on_tree_double_click(self, event: tk.Event[ttk.Treeview]) -> str:
-        """Starts or stops the timer for the double-clicked task row.
-
-        Args:
-            event: Treeview double-click event. Only cell clicks with a real
-                row id toggle a timer; headings and empty table space are
-                ignored.
-
-        Returns:
-            Tk ``"break"`` to prevent follow-on default double-click handling.
-        """
         if self.tree.identify_region(event.x, event.y) != "cell":
             return "break"
         item_id = self.tree.identify_row(event.y)
@@ -3404,7 +3064,6 @@ class TodoTimerApp:
         self.root.wait_window(dialog)
         if not dialog.result:
             return
-        previous_worked_today_signature = self.worked_today_task_signature(item)
         try:
             self.store.update_item(
                 item.id,
@@ -3415,15 +3074,15 @@ class TodoTimerApp:
                 completion_date=dialog.result.get("completion_date") or None,
             )
             if item.completed:
+                if item.timer_started_at is not None:
+                    now = datetime.now()
+                    self.finish_worked_today_segment(item, now)
+                    item.stop_timer(now)
                 item.priority = None
                 if not item.completion_date:
                     item.completion_date = self.today_string()
             else:
                 item.completion_date = None
-            self.preserve_worked_today_totals_after_edit(
-                previous_worked_today_signature,
-                item,
-            )
             if not self.save_todo_file():
                 return
             self.save_current_config()
@@ -3449,13 +3108,8 @@ class TodoTimerApp:
             for part in [item.description.strip(), note_text]
             if part
         )
-        previous_worked_today_signature = self.worked_today_task_signature(item)
         try:
             self.store.update_item(item.id, description=description)
-            self.preserve_worked_today_totals_after_edit(
-                previous_worked_today_signature,
-                item,
-            )
             if not self.save_todo_file():
                 return
             self.save_current_config()
@@ -3570,13 +3224,11 @@ class TodoTimerApp:
             actual_delta = new_total - current_total
             new_worked_today = max(0, current_worked_today + actual_delta)
             item.set_todo_tid_if_missing()
-            if item.timer_started_at is None:
-                item.time_spent_seconds = new_total
-            else:
-                item.time_spent_seconds = 0
-                item.timer_started_at = now - timedelta(
-                    seconds=new_total
-                )
+            # Keep prior work separate from time available for reallocation.
+            adjusted_bank = item.time_spent_seconds + actual_delta
+            if item.timer_started_at is not None and adjusted_bank < 0:
+                item.timer_started_at = now - timedelta(seconds=new_total)
+            item.time_spent_seconds = max(0, adjusted_bank)
             self.set_worked_today_total(item, new_worked_today, now)
             if not self.save_todo_file():
                 return
@@ -3659,7 +3311,7 @@ class TodoTimerApp:
                     destination_item.creation_date = self.today_string()
                 destination_item = self.store.get_by_id(destination_item.id)
 
-            self.apply_timer_reallocation(
+            transferred = self.apply_timer_reallocation(
                 source_item,
                 destination_item,
                 int(dialog.result["reallocated_seconds"]),
@@ -3673,7 +3325,7 @@ class TodoTimerApp:
             self.refresh_tree(select_item_id=destination_item.id)
             self.status_var.set(
                 "Reallocated "
-                f"{format_duration(int(dialog.result['reallocated_seconds']))} "
+                f"{format_duration(transferred)} "
                 f"to {destination_item.description}."
             )
         except Exception as exc:
@@ -3701,81 +3353,48 @@ class TodoTimerApp:
             0,
             int((now - source_item.timer_started_at).total_seconds()),
         )
-        reallocated_seconds = min(
-            max(0, int(reallocated_seconds)),
-            active_seconds,
-        )
-        if reallocated_seconds <= 0:
+        transfer = min(max(0, reallocated_seconds), active_seconds)
+        if transfer <= 0:
             raise RuntimeError("Reallocated time must be greater than zero.")
         source_item.set_todo_tid_if_missing()
         destination_item.set_todo_tid_if_missing()
 
-        source_remainder_seconds = active_seconds - reallocated_seconds
-        source_key = self.worked_today_task_signature(source_item)
-        destination_key = self.worked_today_task_signature(destination_item)
+        source_today = self.current_worked_today_seconds(source_item, now)
+        destination_today = self.current_worked_today_seconds(destination_item, now)
+        midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        transfer_today = min(transfer, source_today, int((now - midnight).total_seconds()))
 
-        self.config.worked_today_active_started_at.pop(source_key, None)
-        if source_remainder_seconds:
-            self.config.worked_today_seconds[source_key] = (
-                self.config.worked_today_seconds.get(source_key, 0)
-                + source_remainder_seconds
-            )
-
-        source_item.time_spent_seconds += source_remainder_seconds
+        source_item.time_spent_seconds += active_seconds - transfer
         source_item.last_worked_at = now
         source_item.timer_started_at = None
-
-        destination_started_at = now - timedelta(seconds=reallocated_seconds)
-        destination_item.timer_started_at = destination_started_at
-        self.config.worked_today_active_started_at[destination_key] = (
-            format_timestamp(destination_started_at)
-        )
-        return reallocated_seconds
+        destination_item.timer_started_at = now - timedelta(seconds=transfer)
+        self.set_worked_today_total(source_item, source_today - transfer_today, now)
+        self.set_worked_today_total(destination_item, destination_today + transfer_today, now)
+        return transfer
 
     def increase_priority(self) -> None:
-        item = self.selected_item()
-        if item is None:
-            return
-        try:
-            self.store.adjust_priority(item.id, -1)
-            if not self.save_todo_file():
-                return
-            self.refresh_tree(select_item_id=item.id)
-        except Exception as exc:
-            messagebox.showerror(
-                APP_TITLE,
-                f"Could not change priority:\n{exc}",
-                parent=self.root,
-            )
+        self.change_priority(-1)
 
     def decrease_priority(self) -> None:
-        item = self.selected_item()
-        if item is None:
-            return
-        try:
-            self.store.adjust_priority(item.id, 1)
-            if not self.save_todo_file():
-                return
-            self.refresh_tree(select_item_id=item.id)
-        except Exception as exc:
-            messagebox.showerror(
-                APP_TITLE,
-                f"Could not change priority:\n{exc}",
-                parent=self.root,
-            )
+        self.change_priority(1)
 
     def clear_priority(self) -> None:
+        self.change_priority(None)
+
+    def change_priority(self, direction: int | None) -> None:
         item = self.selected_item()
-        if item is None:
+        if item is None or item.completed:
             return
         try:
-            self.store.clear_priority(item.id)
-            if not self.save_todo_file():
-                return
-            self.refresh_tree(select_item_id=item.id)
-        except Exception as exc:
+            if direction is None:
+                self.store.clear_priority(item.id)
+            else:
+                self.store.adjust_priority(item.id, direction)
+            if self.save_todo_file():
+                self.refresh_tree(select_item_id=item.id)
+        except (OSError, ValueError) as exc:
             messagebox.showerror(
-                APP_TITLE, f"Could not clear priority:\n{exc}", parent=self.root
+                APP_TITLE, f"Could not change priority.\n{exc}", parent=self.root
             )
 
     def open_first_link(self) -> None:
@@ -3991,57 +3610,23 @@ class TodoTimerApp:
         self.save_current_config()
         self.refresh_tree()
 
-    def column_sort_text(self, item: TodoItem, column: str) -> str:
-        if column == "projects":
-            value = self.format_project_tags(item.projects)
-        elif column == "done":
-            value = "x" if item.completed else ""
-        elif column == "priority":
-            value = item.priority or ""
-        elif column == "created":
-            value = item.creation_date or ""
-        elif column == "lastworked":
-            value = (
-                item.last_worked_at.strftime("%Y-%m-%d")
-                if item.last_worked_at
-                else "not started"
-            )
-        elif column == "spent":
-            value = format_duration(item.total_elapsed_seconds())
-        elif column == "today":
-            worked_today_seconds = self.current_worked_today_seconds(item)
-            value = (
-                format_duration(worked_today_seconds)
-                if worked_today_seconds
-                else ""
-            )
-        elif column == "task":
-            value = self.task_text_without_projects(item)
-        else:
-            value = ""
-        return normalize_sort_text(value)
-
     def sort_items_for_tree(self, items: list[TodoItem]) -> list[TodoItem]:
-        if (
-            not self.column_sort_column
-            or self.column_sort_direction not in COLUMN_SORT_DIRECTIONS
-        ):
+        column = self.column_sort_column
+        if not column or self.column_sort_direction not in COLUMN_SORT_DIRECTIONS:
             return items
 
-        if self.column_sort_column == "priority":
-            return sorted(
-                items,
-                key=lambda item: priority_sort_key(item.priority),
-                reverse=self.column_sort_direction == "desc",
-            )
-
-        return sorted(
-            items,
-            key=lambda item: self.column_sort_text(
-                item, self.column_sort_column
-            ),
-            reverse=self.column_sort_direction == "desc",
-        )
+        now = datetime.now()
+        keys = {
+            "projects": lambda item: normalize_sort_text(" ".join(item.projects)),
+            "done": lambda item: item.completed,
+            "priority": lambda item: priority_sort_key(item.priority),
+            "created": lambda item: item.creation_date or "",
+            "lastworked": lambda item: item.last_worked_at or datetime.max,
+            "spent": lambda item: item.total_elapsed_seconds(now),
+            "today": lambda item: self.current_worked_today_seconds(item, now),
+            "task": lambda item: normalize_sort_text(self.task_text_without_projects(item)),
+        }
+        return sorted(items, key=keys[column], reverse=self.column_sort_direction == "desc")
 
     def current_sort_description(self) -> str:
         if not self.column_sort_column:
@@ -4134,7 +3719,8 @@ class TodoTimerApp:
         incomplete = total - complete
         visible_total = len(visible_by_completion)
         self.status_var.set(
-            f"Tasks: {total} total | {incomplete} incomplete | {complete} complete | Sort: {self.current_sort_description()}"
+            f"Tasks: {total} total | {incomplete} incomplete | "
+            f"{complete} complete | Sort: {self.current_sort_description()}"
         )
         filter_text = self.project_filter_var.get().strip()
         if filter_text:
@@ -4333,14 +3919,12 @@ class TodoTimerApp:
             self.check_in_dialog_open = False
 
     def _check_active_without_timer(self) -> None:
-        """Shows a reminder after sustained active use with no running timer.
-
-        The watch starts when no task timer is running and system idle time is
-        under ``ACTIVE_WITHOUT_TIMER_SECONDS``. If the user becomes idle for at
-        least that threshold or starts a timer, the watch resets. The prompt is
-        shown once per active stretch to avoid repeated interruptions.
-        """
-        if self.idle_dialog_open or self.active_without_timer_prompt_open:
+        """Remind once per active stretch. Idle time or a running timer resets the watch."""
+        if (
+            not self.store.path
+            or self.idle_dialog_open
+            or self.active_without_timer_prompt_open
+        ):
             return
 
         if self.store.running_items():
@@ -4408,7 +3992,9 @@ class TodoTimerApp:
             return False
 
         detected_at = datetime.now()
-        last_activity_at = detected_at - timedelta(seconds=idle_seconds)
+        last_activity_at = max(
+            item.timer_started_at, detected_at - timedelta(seconds=idle_seconds)
+        )
         elapsed_to_last_activity = max(
             0,
             int((last_activity_at - item.timer_started_at).total_seconds()),
@@ -4426,7 +4012,7 @@ class TodoTimerApp:
         self.finish_worked_today_segment(item, last_activity_at)
         self.store.stop_timer(item.id, now=detected_at)
         if not self.save_todo_file():
-            return
+            return False
         self.save_current_config()
         self.refresh_tree(select_item_id=item.id)
         self.status_var.set("Timer stopped after keyboard/mouse inactivity.")
@@ -4486,9 +4072,10 @@ class TodoTimerApp:
                     )
                     return
                 now = datetime.now()
+                self.roll_over_worked_today_if_date_changed(now)
+                midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
                 kept_idle_seconds = max(
-                    0,
-                    int((now - event.last_activity_at).total_seconds()),
+                    0, int((now - max(event.last_activity_at, midnight)).total_seconds())
                 )
                 signature = self.worked_today_task_signature(item)
                 self.config.worked_today_seconds[signature] = (
@@ -4517,20 +4104,40 @@ class TodoTimerApp:
             )
 
     def _tick(self) -> None:
-        if self.roll_over_worked_today_if_date_changed():
-            self.save_current_config()
-        self._check_idle_timer()
-        self._check_running_task_check_in()
-        self._check_active_without_timer()
-        self.check_for_external_todo_changes_if_due()
-        if self.store.running_items():
-            selected = (
-                self.tree.selection()[0] if self.tree.selection() else None
+        try:
+            new_day = self.roll_over_worked_today_if_date_changed()
+            if new_day:
+                self.save_current_config()
+            if self.root.grab_current() is None:
+                self._check_idle_timer()
+                self._check_running_task_check_in()
+                self._check_active_without_timer()
+                if self._closing:
+                    return
+                self.check_for_external_todo_changes_if_due()
+            running = self.store.running_items()
+            sort_by_time = (
+                self.sort_mode == "worked" or self.column_sort_column in {"spent", "today"}
             )
-            self.refresh_tree(select_item_id=selected)
-        self.update_connection_status()
-        self._update_idle_status()
-        self.root.after(1000, self._tick)
+            if new_day or (running and sort_by_time):
+                self.refresh_tree()
+            elif running:
+                now = datetime.now()
+                for item in running:
+                    if self.tree.exists(item.id):
+                        spent = format_duration(item.total_elapsed_seconds(now))
+                        today = self.current_worked_today_seconds(item, now)
+                        self.tree.set(item.id, "spent", spent + " ▶")
+                        self.tree.set(
+                            item.id, "today", format_duration(today) if today else ""
+                        )
+            self.update_connection_status()
+            self._update_idle_status()
+        except (OSError, ValueError) as exc:
+            self.status_var.set(f"Could not update the task list. {exc}")
+        finally:
+            if not self._closing:
+                self.root.after(1000, self._tick)
 
     def ensure_file_loaded(self) -> None:
         if not self.store.path:
@@ -4540,16 +4147,15 @@ class TodoTimerApp:
         archive_path = self.archive_path_var.get().strip()
         if archive_path:
             path = Path(archive_path)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            if not path.exists():
-                path.write_text("", encoding="utf-8")
+            if not path.is_file():
+                raise FileNotFoundError(f"Choose or create the missing archive file {path}.")
             self.update_connection_status()
             return str(path)
 
         path = self.ask_save_text_file(
             "Choose or create archive.txt",
             "archive.txt",
-            overwrite=False,
+            allow_existing=True,
         )
         if not path:
             raise RuntimeError("Choose or create an archive.txt file first.")
@@ -4579,20 +4185,34 @@ class TodoTimerApp:
             return DEFAULT_CHECK_IN_INTERVAL_MINUTES
         return max(0, minutes)
 
-    def on_close(self) -> None:
+    def save_close_state(self) -> None:
         now = datetime.now()
-        for item in self.store.running_items():
-            self.finish_worked_today_segment(item, now)
         self.sync_config_from_state()
-        self.config.last_closed_at = (
-            format_timestamp(now) if self.store.running_items() else ""
-        )
+        running = self.store.running_items()
+        for item in running:
+            self.finish_worked_today_segment(item, now)
+        self.config.last_closed_at = format_timestamp(now) if running else ""
         try:
             self.config_store.save(self.config)
-            self.config_store.loaded = True
-            self.config_store.load_message = "Saved config."
-        except Exception:
-            pass
+        finally:
+            # If restarting or closing fails, keep accounting for the next segment.
+            for item in running:
+                self.start_worked_today_segment(item, now)
+            self.config.last_closed_at = ""
+
+    def on_close(self) -> None:
+        if not self.confirm_pending_edits():
+            return
+        try:
+            self.save_close_state()
+        except OSError as exc:
+            if not messagebox.askyesno(
+                APP_TITLE,
+                f"Could not save settings.\n{exc}\n\nClose anyway?",
+                parent=self.root,
+            ):
+                return
+        self._closing = True
         self.root.destroy()
 
     def run(self) -> None:

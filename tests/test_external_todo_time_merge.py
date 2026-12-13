@@ -26,6 +26,13 @@ class ExternalTodoTimeMergeTests(unittest.TestCase):
                 TodoFileShadow.diff_can_auto_accept_without_merge_base(diff)
             )
 
+            invalid = after.replace("06-16", "02-30")
+            diff = shadow.describe_task_line_changes(before, invalid)
+            self.assertEqual(diff.unmatched_added_lines, [invalid.strip()])
+            self.assertFalse(
+                TodoFileShadow.diff_can_auto_accept_without_merge_base(diff)
+            )
+
     def test_divergent_spent_changes_require_a_merge_base(self) -> None:
         """Simulates two machines recording different time from one old file."""
         with TemporaryDirectory() as temp_dir:
