@@ -1659,6 +1659,7 @@ class TodoTimerApp:
         self.session_name_var = tk.StringVar(value="No timer running")
         self.session_time_var = tk.StringVar()
         self.show_shortcuts_var = tk.BooleanVar(value=False)
+        self.christmas_var = tk.BooleanVar(value=False)
         self.last_stopped: TodoItem | None = None
         self.hidden_addition: TodoItem | None = None
         self.deleted_task: DeletedTask | None = None
@@ -1667,8 +1668,8 @@ class TodoTimerApp:
         self._last_saved_column_widths: dict[str, int] = {}
 
         self._build_styles()
-        self._build_menu()
         self._build_ui()
+        self._build_menu()
         self._bind_shortcuts()
         self._bind_activity_tracking()
 
@@ -1912,6 +1913,11 @@ class TodoTimerApp:
             label="Show shortcuts", variable=self.show_shortcuts_var,
             command=self.update_shortcuts,
         )
+        if self.christmas_images:
+            view_menu.add_checkbutton(
+                label="Christmas accents", variable=self.christmas_var,
+                command=self.toggle_christmas_accents,
+            )
         view_menu.add_command(
             label="Find task", command=self.focus_filter,
             accelerator=shortcut_label("find_task"),
@@ -1960,6 +1966,83 @@ class TodoTimerApp:
         self._build_session(outer)
         self._build_status(outer)
         self._build_shortcut_row(outer)
+        self._build_christmas_accents(outer)
+
+    def _build_christmas_accents(self, outer: ttk.Frame) -> None:
+        # A standalone copy of the three Python files can run without the artwork.
+        try:
+            self.christmas_images = {
+                name: tk.PhotoImage(master=self.root, file=self.repo_path / "assets" / f"{name}.png")
+                for name in ("snowflakes", "snowdrift", "santa-hat")
+            }
+        except tk.TclError:
+            self.christmas_images = {}
+            return
+        style = ttk.Style(self.root)
+        panel = style.lookup("TFrame", "background") or self.root.cget("background")
+        field = style.lookup("Treeview", "fieldbackground") or style.lookup("Treeview", "background")
+
+        def decoration(parent, name, background):
+            return tk.Label(
+                parent, image=self.christmas_images[name], background=background,
+                borderwidth=0, highlightthickness=0, takefocus=False,
+            )
+
+        self.snowflakes = decoration(self.quick_add_entry.master, "snowflakes", panel)
+        self.santa_hat = decoration(outer, "santa-hat", panel)
+        self.snowdrift = decoration(self.tree, "snowdrift", field or panel)
+        # Treeview computes row bounds after the resize event has been delivered.
+        self.tree.bind(
+            "<Configure>", lambda _: self.tree.after_idle(self.position_snowdrift), add="+"
+        )
+        self.update_christmas_accents()
+
+    def toggle_christmas_accents(self) -> None:
+        enabled = self.christmas_var.get()
+        # Switching back to the seasonal default clears the manual override.
+        if enabled == (date.today().month == 12):
+            self.config.christmas_accents = "december"
+        else:
+            self.config.christmas_accents = "always" if enabled else "never"
+        self.update_christmas_accents()
+        self.save_current_config()
+
+    def position_snowdrift(self) -> None:
+        if not self.christmas_var.get():
+            return
+        # Only use empty space below the last row, even after a filter or resize.
+        top = self.tree.winfo_height() - self.snowdrift.winfo_reqheight() - 1
+        if top > 0 and self.tree.identify_region(8, top) == "nothing":
+            self.snowdrift.place(relx=1, rely=1, x=-1, y=-1, anchor="se")
+        else:
+            self.snowdrift.place_forget()
+
+    def update_christmas_accents(self) -> None:
+        if not self.christmas_images:
+            return
+        preference = self.config.christmas_accents
+        enabled = preference == "always" or (
+            preference == "december" and date.today().month == 12
+        )
+        if enabled != bool(self.snowflakes.winfo_manager()):
+            self.christmas_var.set(enabled)
+            if enabled:
+                self.snowflakes.place(relx=1, anchor="ne")
+                self.position_snowdrift()
+            else:
+                self.snowflakes.place_forget()
+                self.snowdrift.place_forget()
+
+        show_hat = enabled and bool(self.session_time_var.get())
+        if show_hat == bool(self.santa_hat.winfo_manager()):
+            return
+        if show_hat:
+            self.santa_hat.place(
+                in_=self.session_clock, anchor="sw", x=-12,
+                y=self.session_clock.winfo_reqheight() // 4 + 1,
+            )
+        else:
+            self.santa_hat.place_forget()
 
     def _build_quick_add(self, outer: ttk.Frame) -> None:
         add_frame = ttk.Frame(outer)
@@ -2089,7 +2172,7 @@ class TodoTimerApp:
 
     def _build_session(self, outer: ttk.Frame) -> None:
         ttk.Frame(outer, height=1, style="Divider.TFrame").grid(
-            row=3, column=0, sticky="ew", pady=(10, 9)
+            row=3, column=0, sticky="ew", pady=(8, 11)
         )
         session = ttk.Frame(outer)
         session.grid(row=4, column=0, sticky="ew")
@@ -4076,6 +4159,7 @@ class TodoTimerApp:
             self.tree.see(current_selection)
 
         self.filter_status_var.set(f"{len(items)} of {len(self.store.items)} tasks")
+        self.position_snowdrift()
         if self.hidden_addition is not None and (
             self.tree.exists(self.hidden_addition.id)
             or not any(item is self.hidden_addition for item in self.store.items)
@@ -4157,6 +4241,7 @@ class TodoTimerApp:
                 self.session_name_var.set("No timer running")
                 self.resume_button.grid_remove()
         self.session_tip.set_text(self.session_name_var.get())
+        self.update_christmas_accents()
         self.idle_status_var.set("     ·     ".join(parts))
 
     def _current_idle_seconds(self) -> int | None:

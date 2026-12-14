@@ -12,7 +12,7 @@ Use Python 3.10 or newer with Tkinter. The app and tests use only the Python sta
 python todo_timer.pyw
 ```
 
-On Windows, `pythonw todo_timer.pyw` runs without a console. Keep `todo_timer.pyw`, `todo_core.py` and `todo_report.py` together.
+On Windows, `pythonw todo_timer.pyw` runs without a console. Keep `todo_timer.pyw`, `todo_core.py` and `todo_report.py` together. Include `assets/` for the optional Christmas decorations.
 
 ## Work with tasks
 
@@ -23,6 +23,8 @@ On Windows, `pythonw todo_timer.pyw` runs without a console. Keep `todo_timer.py
 5. Press **X** to complete or reopen a task. When completed tasks are hidden, selection moves to the next visible task, or the previous one at the end of the list. Use **File → Archive completed tasks** to move completed tasks to a separate archive file.
 
 **Undo** appears immediately after a deletion. It restores the task in file order with its recorded time. If the timer was running, it stays stopped. Use Undo before another operation replaces the status message.
+
+The [Santa hat and snow](docs/christmas-accents.png) appear in December by default. Use **View → Christmas accents** to turn them off in December or keep them on year-round by enabling them in another month. Toggle again in the same month to restore the December schedule.
 
 ## Time a task
 
