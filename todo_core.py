@@ -617,12 +617,16 @@ class TodoStore:
         return len(completed)
 
     def add_from_text(self, text: str) -> TodoItem:
-        item = parse_todo_line(text, line_index=len(self.items))
+        return self.add_item(parse_todo_line(text))
+
+    def add_item(self, item: TodoItem) -> TodoItem:
+        """Add an already parsed task using the same checks as a pasted line."""
         item.set_todo_tid_if_missing()
         if any(other.id == item.id for other in self.items):
             raise TodoFormatError(f"Duplicate task ID {item.id!r}.")
         if item.timer_started_at and (item.completed or self.running_items()):
             raise TodoFormatError("Only one incomplete task can have an active timer.")
+        item.line_index = len(self.items)
         self.items.append(item)
         return item
 

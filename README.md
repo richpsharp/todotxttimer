@@ -1,8 +1,8 @@
-<img width="1377" height="910" alt="image" src="https://github.com/user-attachments/assets/8bebd658-1690-49eb-8a51-e50e69833c43" />
-
 # TodoTimerTXT
 
 TodoTimerTXT is a keyboard-driven desktop task list and timer. It stores tasks in a plain UTF-8 text file. The project was inspired by Gina Trapani’s todo.txt and [todotxt.net](https://github.com/benrhughes/todotxt.net).
+
+![The Windows task list with Meeting selected while the Proposal timer runs](docs/task-list.png)
 
 ## Run
 
@@ -17,10 +17,22 @@ On Windows, `pythonw todo_timer.pyw` runs without a console. Keep `todo_timer.py
 ## Work with tasks
 
 1. Use **File → Open todo.txt** or **Create new todo.txt**. Create expects a new filename.
-2. Press **Ctrl+N** to focus the entry and **Ctrl+Enter** to add a task. Use **Cmd** on macOS.
-3. Double-click a task to start or stop its timer. Starting another stops the current one. Use the **Task** menu for editing, notes, time adjustments and reallocation.
-4. Filter with words, exact project tags or exclusions. For example, `report +client !draft` matches tasks containing “report” with the `+client` tag, excluding “draft”.
-5. Press **X** on a selected task to toggle completion. Choose a separate archive file in **File**, then use **Archive completed tasks** to move completed tasks there.
+2. Press **Ctrl+N** to focus the entry and **Ctrl+Enter** to add a task. Use **Cmd** on macOS. **Add & start** switches the timer to the new task.
+3. Press **Ctrl+F** to focus **Match**. For example, `report +client !draft` matches tasks containing “report” with the `+client` tag, excluding “draft”. Press **Down** to focus the results or **Esc** to clear the filter. If a new task falls outside the filter, use **Show task** to reveal it.
+4. Right-click a row, press **Shift+F10**, or open **Task** to edit, append notes, adjust time, or copy a todo.txt line. **View → Show shortcuts** displays the keyboard reference for this session.
+5. Press **X** to complete or reopen a task. When completed tasks are hidden, selection moves to the next visible task, or the previous one at the end of the list. Use **File → Archive completed tasks** to move completed tasks to a separate archive file.
+
+**Undo** appears immediately after a deletion. It restores the task in file order with its recorded time. If the timer was running, it stays stopped. Use Undo before another operation replaces the status message.
+
+## Time a task
+
+Double-click a row or use **Ctrl+T** (**Cmd+T** on macOS) to start or stop its timer. Starting another task stops the previous timer. **Total** includes all recorded time. **Today** counts work since local midnight.
+
+The running task and current session stay visible below the list, even when **Match** hides the row. **Show** reveals the task. **Stop timer** stops that session without changing your selection or filter. **Resume** starts a new session on the task you just stopped.
+
+**Reallocate time** moves part or all of the active session. Select the destination row first or choose a task in the dialog. A new task overrides the selection. Check the two totals before confirming. **All** uses the session duration when the dialog opened. Time spent in the dialog stays on the original task. The destination timer continues running.
+
+Use **View → Check-in interval** to schedule a prompt while timing a task. You can keep timing, stop, or reallocate from the prompt. Set the interval to zero to turn prompts off.
 
 Task changes save automatically. The app checks for outside edits before saving and periodically while open. If a save fails or you cancel a conflict prompt, your edit can remain in memory. Use **File → Save** to retry. An external change to only `lastworked` can reload automatically when there are no local edits or running timers. Changes to accumulated or active time require review.
 
@@ -54,7 +66,7 @@ Use the `OPENAI_API_KEY` environment variable or **Tools → OpenAI key**. A sav
 python -m unittest discover -v
 ```
 
-Tests use temporary files and mocked network and dialog calls. They do not require a desktop session or an API key.
+Tests use temporary files and require no API key. The widget tests in `tests/test_desktop.py` use hidden Tk windows and skip when no display is available. The other tests run without a desktop session.
 
 ## License
 

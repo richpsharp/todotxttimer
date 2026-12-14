@@ -237,6 +237,50 @@ class AppTest(unittest.TestCase):
         self.assertEqual(len(self.app.store.items), 1)
         self.app.quick_add_var.set.assert_called_once_with("")
 
+    def test_add_and_start_saves_a_single_running_task(self) -> None:
+        app = self.app
+        original = app.store.add_from_text("Original")
+        started = self.now - timedelta(minutes=5)
+        original.start_timer(started)
+        app.start_worked_today_segment(original, started)
+        app.ensure_file_loaded = Mock()
+        app.quick_add_var = Mock()
+        app.tree = Mock()
+        app.save_todo_file = Mock(return_value=True)
+        app.quick_add_var.get.return_value = "x Already done"
+        with patch("tkinter.messagebox.showerror") as error:
+            app.quick_add(start=True)
+            error.assert_called_once()
+        self.assertEqual(app.store.items, [original])
+        app.save_todo_file.assert_not_called()
+        app.quick_add_var.get.return_value = "New call +client"
+        app.quick_add(start=True)
+        app.save_todo_file.assert_called_once_with()
+        self.assertGreaterEqual(original.time_spent_seconds, 300)
+        self.assertEqual([item.description for item in app.store.running_items()],
+                         ["New call +client"])
+
+    def test_check_in_stops_the_running_task_even_when_another_is_selected(self) -> None:
+        app = self.app
+        running = app.store.add_from_text("Writing")
+        selected = app.store.add_from_text("Meeting")
+        running.start_timer(self.now - timedelta(minutes=45))
+        app.selected_item = lambda: selected
+        app.ensure_file_loaded = Mock()
+        app.save_todo_file = Mock(return_value=True)
+        app.idle_dialog_open = app.check_in_dialog_open = False
+        app.check_in_interval_minutes = 30
+        dialog = Mock(return_value=Mock(result="stop"))
+        with patch.dict(App._show_running_task_check_in.__globals__,
+                        RunningTaskCheckInDialog=dialog):
+            app._check_running_task_check_in()
+            app._check_running_task_check_in()
+        dialog.assert_called_once()
+        self.assertFalse(app.store.running_items())
+        self.assertGreaterEqual(running.time_spent_seconds, 2700)
+        self.assertEqual(selected.time_spent_seconds, 0)
+        self.assertFalse(app.check_in_dialog_open)
+
     def test_archiving_preserves_other_files_daily_totals(self) -> None:
         with TemporaryDirectory() as folder:
             path = Path(folder) / "todo.txt"
