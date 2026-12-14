@@ -1,0 +1,236 @@
+"""Exercise the real Tk widgets with temporary files and no startup timers."""
+from contextlib import ExitStack
+from datetime import datetime, timedelta
+from pathlib import Path
+from runpy import run_path
+from tempfile import TemporaryDirectory
+import tkinter as tk
+from tkinter import font as tkfont
+import unittest
+from unittest.mock import patch
+
+from todo_core import format_timestamp
+
+App = run_path(str(Path(__file__).resolve().parents[1] / "todo_timer.pyw"))["TodoTimerApp"]
+
+
+class DesktopTest(unittest.TestCase):
+    def setUp(self):
+        resources = ExitStack()
+        self.addCleanup(resources.close)
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            if "display" in str(exc).lower():
+                self.skipTest(str(exc))
+            raise
+        root.withdraw()
+        resources.callback(root.destroy)
+        self.folder = Path(resources.enter_context(TemporaryDirectory()))
+        resources.enter_context(patch("todo_core.ConfigStore._default_path",
+                                      return_value=self.folder / "config.json"))
+        resources.enter_context(patch.dict(
+            App.__init__.__globals__, app_window_title=lambda _: "Test",
+            activate_modal_dialog=lambda dialog, *a, **kw: dialog.withdraw(),
+        ))
+        for kind in ("showerror", "showwarning", "showinfo"):
+            resources.enter_context(patch(f"tkinter.messagebox.{kind}", side_effect=AssertionError))
+        with patch("tkinter.Tk", return_value=root), patch.object(root, "after"):
+            self.app = App()
+        self.app.show_completed_var.set(False)
+        start = datetime.now() - timedelta(minutes=45)
+        path = self.folder / "todo.txt"
+        path.write_text(
+            f"(A) Proposal +client tid:proposal active:{format_timestamp(start)}\n"
+            "(B) Meeting +client tid:meeting spent:00:10:00\n"
+            "(C) Expenses +admin tid:expenses\n",
+            encoding="utf-8",
+        )
+        self.app.open_file(str(path))
+        self.app.tree.selection_set("meeting")
+
+    def test_first_active_session_is_not_marked_unstarted(self):
+        self.assertEqual(self.app.tree.set("proposal", "lastworked"), "Running")
+
+    def test_completion_selects_next_then_previous_visible_task(self):
+        app = self.app
+        app.toggle_complete_selected()
+        self.assertEqual(app.tree.selection(), ("expenses",))
+        app.toggle_complete_selected()
+        self.assertEqual(app.tree.selection(), ("proposal",))
+        self.assertEqual(app.status_var.get(), "Task completed.")
+
+    def test_stop_and_resume_do_not_target_the_selected_row(self):
+        app = self.app
+        app.project_filter_var.set("+admin")
+        app.focus_results()
+        self.assertEqual(app.tree.selection(), ("expenses",))
+        self.assertIn("Proposal", app.session_name_var.get())
+        self.assertFalse(app.tree.exists("proposal"))
+        app.stop_running_timer()
+        self.assertFalse(app.store.running_items())
+        self.assertEqual(app.tree.selection(), ("expenses",))
+        self.assertEqual(app.project_filter_var.get(), "+admin")
+        self.assertGreaterEqual(app.store.get_by_id("proposal").time_spent_seconds, 2700)
+        app.resume_last_timer()
+        self.assertEqual(app.store.running_items()[0].id, "proposal")
+        app.show_running_timer()
+        self.assertEqual(app.tree.selection(), ("proposal",))
+        self.assertEqual(app.project_filter_var.get(), "")
+
+    def test_multiple_imported_timers_do_not_look_stopped(self):
+        app = self.app
+        other = self.folder / "import.txt"
+        started = format_timestamp(datetime.now())
+        other.write_text(f"One active:{started}\nTwo active:{started}\n", encoding="utf-8")
+        app.open_file(str(other))
+        self.assertIn("2 timers running", app.session_name_var.get())
+        self.assertFalse(app.session_actions.grid_info())
+        self.assertFalse(app.resume_button.grid_info())
+
+    def test_stop_works_for_an_imported_timer_on_a_completed_row(self):
+        app = self.app
+        other = self.folder / "completed.txt"
+        started = format_timestamp(datetime.now() - timedelta(minutes=5))
+        other.write_text(f"x Done active:{started}\n", encoding="utf-8")
+        app.open_file(str(other))
+        with patch("tkinter.messagebox.showinfo"):
+            app.stop_running_timer()
+        self.assertFalse(app.store.running_items())
+        self.assertTrue(app.store.items[0].completed)
+        self.assertFalse(app.resume_button.grid_info())
+
+    def test_copy_uses_the_selected_todo_line(self):
+        app = self.app
+        with patch.object(app.root, "clipboard_clear") as clear, \
+             patch.object(app.root, "clipboard_append") as append:
+            app.copy_task_line()
+        clear.assert_called_once()
+        append.assert_called_once_with("(B) Meeting +client tid:meeting spent:00:10:00")
+
+    def test_hidden_addition_can_be_revealed_explicitly(self):
+        app = self.app
+        app.project_filter_var.set("+admin")
+        app.quick_add_var.set("Call +client")
+        app.quick_add()
+        self.assertEqual(app.project_filter_var.get(), "+admin")
+        self.assertIn("hidden", app.status_var.get())
+        app.show_added_button.invoke()
+        self.assertEqual(app.selected_item().description, "Call +client")
+
+    def test_timer_controls_and_shortcuts_menu(self):
+        app = self.app
+        self.assertEqual(
+            [b.cget("text") for b in app.session_actions.winfo_children()],
+            ["Show", "Stop timer", "Reallocate time…"],
+        )
+        menu = app.root.nametowidget(str(app.root.cget("menu")))
+        view = app.root.nametowidget(str(menu.entrycget("View", "menu")))
+        self.assertFalse(app.shortcut_frame.grid_info())
+        view.invoke("Show shortcuts")
+        self.assertTrue(app.shortcut_frame.grid_info())
+        view.invoke("Show shortcuts")
+        self.assertFalse(app.shortcut_frame.grid_info())
+
+    def test_saved_column_widths_fit_the_timer_font(self):
+        app = self.app
+        font = tkfont.nametofont("TkDefaultFont", root=app.root)
+        app.config.column_widths.update(created=80, spent=70, today=132)
+        for column, content in (("spent", "00:45:00 ▶"), ("created", "2026-12-13")):
+            self.assertGreaterEqual(app.tree_column_width(column), font.measure(content) + 16)
+        self.assertGreaterEqual(app.tree_column_width("today"), 132)
+
+    def test_transfer_preview_and_confirmation(self):
+        app = self.app
+
+        def transfer(dialog):
+            dialog.amount_var.set("wrong")
+            self.assertIn("minutes", dialog.preview_message.cget("text"))
+            self.assertEqual(dialog.target_time.cget("text"), "")
+            dialog.amount_var.set("15")
+            self.assertEqual(dialog.target_time.cget("text"), "00:10:00  →  00:25:00")
+            self.assertEqual(dialog.source_name.cget("text"), "Proposal +client")
+            self.assertEqual(dialog.target_name.cget("text"), "Meeting +client")
+            dialog.new_task_text.insert("1.0", "Another call +client")
+            dialog.update_preview()
+            self.assertIn("Another call", dialog.preview_message.cget("text"))
+            self.assertEqual(dialog.target_time.cget("text"), "00:00:00  →  00:15:00")
+            dialog.new_task_text.delete("1.0", "end")
+            dialog._on_save()
+
+        with patch.object(app.root, "wait_window", transfer):
+            app.reallocate_time_selected()
+        self.assertEqual(app.store.running_items()[0].id, "meeting")
+        self.assertGreaterEqual(app.store.get_by_id("proposal").time_spent_seconds, 1800)
+        self.assertGreaterEqual(app.store.get_by_id("meeting").total_elapsed_seconds(), 1500)
+
+    def test_invalid_new_destination_stays_in_the_transfer_dialog(self):
+        app = self.app
+
+        def try_invalid(dialog):
+            for title in ("x Already complete", "Other tid:proposal", "Bad active:invalid"):
+                with self.subTest(title=title):
+                    dialog.new_task_text.delete("1.0", "end")
+                    dialog.new_task_text.insert("1.0", title)
+                    dialog.update_preview()
+                    self.assertEqual(dialog.target_time.cget("text"), "")
+                    with patch("tkinter.messagebox.showerror"):
+                        dialog._on_save()
+                    self.assertIsNone(dialog.result)
+                    self.assertTrue(dialog.winfo_exists())
+            dialog.destroy()
+
+        with patch.object(app.root, "wait_window", try_invalid):
+            app.reallocate_time_selected()
+        self.assertEqual(app.store.running_items()[0].id, "proposal")
+
+    def test_failed_save_remains_visible_after_filter_change_and_retry(self):
+        app = self.app
+        app.quick_add_var.set("Retry me")
+        with patch.object(app.store, "save", side_effect=OSError("locked")), \
+             patch("tkinter.messagebox.showerror"):
+            app.quick_add()
+        app.project_filter_var.set("+admin")
+        app.update_connection_status()
+        self.assertIn("unsaved", app.todo_status_var.get())
+        app.save_file()
+        self.assertNotIn("unsaved", app.todo_status_var.get())
+        self.assertEqual(app.store.path.read_text(encoding="utf-8").count("Retry me"), 1)
+
+    def test_scheduled_check_in_can_keep_timing_or_open_reallocation(self):
+        app = self.app
+        for choice in ("keep", "move"):
+            with self.subTest(choice=choice), \
+                 patch.object(app.root, "wait_window", lambda dialog: dialog.finish(choice)), \
+                 patch.object(app, "reallocate_time_selected") as move:
+                app._show_running_task_check_in(app.store.get_by_id("proposal"), 2700)
+                self.assertEqual(move.called, choice == "move")
+                self.assertEqual(app.store.running_items()[0].id, "proposal")
+                self.assertFalse(app.check_in_dialog_open)
+
+    def test_undo_delete_restores_order_and_time_without_restarting(self):
+        app = self.app
+        app.tree.selection_set("proposal")
+        before = [item.id for item in app.store.items]
+        today = app.total_worked_today_seconds()
+        with patch("tkinter.messagebox.askyesno", return_value=True):
+            app.delete_selected()
+        self.assertFalse(app.tree.exists("proposal"))
+        app.undo_button.invoke()
+        self.assertEqual(app.selected_item().id, "proposal")
+        self.assertFalse(app.store.running_items())
+        self.assertGreaterEqual(app.selected_item().time_spent_seconds, 2700)
+        self.assertGreaterEqual(app.total_worked_today_seconds(), today)
+        self.assertFalse(app.store.has_unsaved_changes)
+        app.undo_delete()
+        self.assertEqual([item.id for item in app.store.items], before)
+
+    def test_undo_cannot_insert_into_another_file(self):
+        app = self.app
+        with patch("tkinter.messagebox.askyesno", return_value=True):
+            app.delete_selected()
+        other = self.folder / "other.txt"
+        other.write_text("Different list\n", encoding="utf-8")
+        app.open_file(str(other))
+        app.undo_delete()
+        self.assertEqual(other.read_text(encoding="utf-8"), "Different list\n")

@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
+from tkinter import font as tkfont
 from tkinter import filedialog, messagebox, simpledialog, ttk
 import webbrowser
 
@@ -31,6 +32,7 @@ from todo_core import (
     normalize_sort_text,
     priority_sort_key,
     parse_timestamp,
+    parse_todo_line,
     serialize_todo_line,
     split_task_description_tags,
 )
@@ -46,24 +48,34 @@ UPDATE_REMOTE_REF = f"{UPDATE_REMOTE}/{UPDATE_BRANCH}"
 EXTERNAL_TODO_CHECK_SECONDS = 60
 TREE_COLUMN_LABELS = {
     "projects": "+ Tags",
-    "done": "✔️",
+    "done": "✓",
     "priority": "⚑",
-    "created": "🌱",
-    "lastworked": "⚒",
-    "spent": "⏱️",
-    "today": "☀️",
+    "created": "Created",
+    "lastworked": "Last worked",
+    "spent": "Total",
+    "today": "Today",
     "task": "Task",
 }
 TREE_COLUMNS = tuple(TREE_COLUMN_LABELS)
+COLUMN_TIPS = {
+    "projects": "Project tags. Use +tag in Match to filter.",
+    "done": "Completed. Press X to complete or reopen a task.",
+    "priority": "Priority, from A to Z.",
+    "created": "Date the task was created.",
+    "lastworked": "Last date worked, or Running for an active timer.",
+    "spent": "All time recorded for this task, including the current session.",
+    "today": "Time recorded for this task since midnight.",
+    "task": "Double-click to start or stop. Right-click for task actions.",
+}
 TREE_COLUMN_OPTIONS = {
     "projects": (150, "w", False),
-    "done": (20, "center", False),
-    "priority": (64, "center", False),
-    "created": (80, "center", False),
-    "lastworked": (80, "center", False),
-    "spent": (70, "center", False),
-    "today": (80, "center", False),
-    "task": (560, "w", True),
+    "done": (34, "center", False),
+    "priority": (42, "center", False),
+    "created": (104, "center", False),
+    "lastworked": (108, "center", False),
+    "spent": (104, "center", False),
+    "today": (94, "center", False),
+    "task": (160, "w", True),
 }
 TREE_COLUMN_WIDTHS = {
     column: options[0] for column, options in TREE_COLUMN_OPTIONS.items()
@@ -110,6 +122,10 @@ SHORTCUTS = {
     "new_task": ShortcutSpec(
         ("<Control-n>",), ("<Command-n>",),
         "Ctrl+N", "Cmd+N",
+    ),
+    "find_task": ShortcutSpec(
+        ("<Control-f>",), ("<Command-f>",),
+        "Ctrl+F", "Cmd+F",
     ),
     "submit_task": ShortcutSpec(
         ("<Control-Return>",), ("<Command-Return>", "<Control-Return>"),
@@ -510,52 +526,40 @@ class RunningTaskCheckInDialog(tk.Toplevel):
         master: tk.Misc,
         item: TodoItem,
         elapsed_seconds: int,
-        reallocate_shortcut: str,
     ):
         super().__init__(master)
         self.title("Task check-in")
         self.resizable(False, False)
         self.transient(master)
+        self.result = "keep"
 
-        body = ttk.Frame(self, padding=14)
-        body.grid(sticky="nsew")
-        body.columnconfigure(0, weight=1)
+        body = ttk.Frame(self, padding=16)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text="Still working on this task?").pack(anchor="w")
+        ttk.Label(
+            body, text=item.description, wraplength=460, style="Title.TLabel"
+        ).pack(anchor="w", pady=(8, 2))
+        ttk.Label(
+            body, text=f"Current session   {format_duration(elapsed_seconds)}", style="Muted.TLabel"
+        ).pack(anchor="w")
+        buttons = ttk.Frame(body)
+        buttons.pack(anchor="e", pady=(16, 0))
+        keep = ttk.Button(buttons, text="Keep timing", command=lambda: self.finish("keep"))
+        keep.pack(side="left")
+        ttk.Button(buttons, text="Stop timer", command=lambda: self.finish("stop")).pack(
+            side="left", padx=8
+        )
+        ttk.Button(buttons, text="Reallocate time…", command=lambda: self.finish("move")).pack(
+            side="left"
+        )
+        self.protocol("WM_DELETE_WINDOW", lambda: self.finish("keep"))
+        self.bind("<Escape>", lambda event: self.finish("keep"))
+        keep.bind("<Return>", lambda event: self.finish("keep"))
+        activate_modal_dialog(self, master, focus_widget=keep)
 
-        ttk.Label(
-            body,
-            text="Did you mean to keep timing this task?",
-            wraplength=560,
-        ).grid(row=0, column=0, sticky="w", pady=(0, 10))
-        ttk.Label(
-            body,
-            text=f"Task: {item.description}",
-            wraplength=560,
-        ).grid(row=1, column=0, sticky="w", pady=(0, 6))
-        ttk.Label(
-            body,
-            text=f"Current timer: {format_duration(elapsed_seconds)}",
-        ).grid(row=2, column=0, sticky="w", pady=(0, 10))
-        ttk.Label(
-            body,
-            text=(
-                "If not, close this check-in, select the task that should "
-                f"receive the time, then press {reallocate_shortcut} to "
-                "reallocate."
-            ),
-            wraplength=560,
-        ).grid(row=3, column=0, sticky="w", pady=(0, 12))
-
-        button_row = ttk.Frame(body)
-        button_row.grid(row=4, column=0, sticky="e")
-        ttk.Button(
-            button_row,
-            text="Thanks",
-            command=lambda: close_modal_dialog(self),
-        ).pack(side="right")
-
-        self.protocol("WM_DELETE_WINDOW", lambda: close_modal_dialog(self))
-        self.bind("<Escape>", lambda event: close_modal_dialog(self))
-        activate_modal_dialog(self, master)
+    def finish(self, response: str) -> None:
+        self.result = response
+        close_modal_dialog(self)
 
 
 class RunningTimerRecoveryDialog(tk.Toplevel):
@@ -1326,6 +1330,21 @@ class AdjustTimeDialog(tk.Toplevel):
         close_modal_dialog(self)
 
 
+@dataclass(frozen=True, slots=True)
+class TimerTransfer:
+    destination: TodoItem
+    create_task: bool
+    seconds: int
+
+
+@dataclass(frozen=True, slots=True)
+class DeletedTask:
+    item: TodoItem
+    position: int
+    day: date
+    worked_today: int
+
+
 class ReallocateTimeDialog(tk.Toplevel):
     QUICK_MINUTES = (1, 5, 30)
 
@@ -1333,7 +1352,7 @@ class ReallocateTimeDialog(tk.Toplevel):
         self,
         master: tk.Misc,
         source_item: TodoItem,
-        destination_items: list[TodoItem],
+        tasks: list[TodoItem],
         active_seconds: int,
         selected_destination_id: str | None = None,
     ):
@@ -1341,10 +1360,13 @@ class ReallocateTimeDialog(tk.Toplevel):
         self.title("Reallocate active timer time")
         self.resizable(True, True)
         self.transient(master)
-        self.result: dict[str, object] | None = None
+        self.result: TimerTransfer | None = None
+        self.task_ids = {task.id for task in tasks}
         self.destination_labels: dict[str, TodoItem] = {}
+        self.source_item = source_item
         self.active_seconds = max(0, active_seconds)
-        self.amount_var = tk.StringVar(value="")
+        initial_amount = "15" if self.active_seconds >= 900 else ""
+        self.amount_var = tk.StringVar(value=initial_amount)
         self.destination_var = tk.StringVar()
 
         self.columnconfigure(0, weight=1)
@@ -1355,30 +1377,32 @@ class ReallocateTimeDialog(tk.Toplevel):
         body.columnconfigure(1, weight=1)
         body.rowconfigure(3, weight=1)
 
-        ttk.Label(body, text="Move time from").grid(
-            row=0, column=0, sticky="nw", padx=(0, 8), pady=(0, 8)
+        ttk.Label(body, text="Move time from", style="Muted.TLabel").grid(
+            row=0, column=0, sticky="nw", padx=(0, 16), pady=(0, 8)
         )
         ttk.Label(
             body,
-            text=serialize_todo_line(source_item),
-            wraplength=680,
+            text=source_item.description,
+            style="Strong.TLabel", wraplength=460,
         ).grid(row=0, column=1, sticky="ew", pady=(0, 8))
 
-        ttk.Label(body, text="Active session").grid(
+        ttk.Label(body, text="Active session", style="Muted.TLabel").grid(
             row=1, column=0, sticky="w", padx=(0, 8), pady=(0, 8)
         )
         ttk.Label(
             body,
-            text=format_duration(self.active_seconds),
+            text=format_duration(self.active_seconds), style="Strong.TLabel",
         ).grid(row=1, column=1, sticky="w", pady=(0, 8))
 
-        ttk.Label(body, text="Existing task").grid(
-            row=2, column=0, sticky="nw", padx=(0, 8), pady=(0, 8)
+        ttk.Label(body, text="Existing task", style="Muted.TLabel").grid(
+            row=2, column=0, sticky="w", padx=(0, 8), pady=(0, 8)
         )
         labels: list[str] = []
         selected_label = ""
-        for index, item in enumerate(destination_items, start=1):
-            label = f"{index}. {serialize_todo_line(item)}"
+        for item in tasks:
+            if item.id == source_item.id or item.completed:
+                continue
+            label = f"{len(labels) + 1}. {item.description}"
             labels.append(label)
             self.destination_labels[label] = item
             if item.id == selected_destination_id:
@@ -1393,13 +1417,17 @@ class ReallocateTimeDialog(tk.Toplevel):
         if labels:
             self.destination_var.set(selected_label or labels[0])
 
-        ttk.Label(body, text="Or new task").grid(
-            row=3, column=0, sticky="nw", padx=(0, 8), pady=(0, 8)
+        ttk.Label(body, text="Or new task", style="Muted.TLabel").grid(
+            row=3, column=0, sticky="nw", padx=(0, 8), pady=(5, 8)
         )
-        self.new_task_text = tk.Text(body, height=3, width=80, wrap="word")
+        self.new_task_text = tk.Text(
+            body, height=2, width=46, wrap="word", font="TkTextFont",
+            padx=7, pady=5, borderwidth=0, highlightthickness=1,
+            highlightbackground="#c1c7d0", highlightcolor="#125ca4",
+        )
         self.new_task_text.grid(row=3, column=1, sticky="nsew", pady=(0, 8))
 
-        ttk.Label(body, text="Reallocate").grid(
+        ttk.Label(body, text="Reallocate", style="Muted.TLabel").grid(
             row=4, column=0, sticky="w", padx=(0, 8), pady=(0, 8)
         )
         amount_row = ttk.Frame(body)
@@ -1407,46 +1435,55 @@ class ReallocateTimeDialog(tk.Toplevel):
         ttk.Entry(
             amount_row,
             textvariable=self.amount_var,
-            width=10,
+            width=6,
         ).pack(side="left")
-        ttk.Label(amount_row, text="minutes").pack(side="left", padx=(8, 0))
-
-        quick_frame = ttk.Frame(body)
-        quick_frame.grid(row=5, column=1, sticky="w", pady=(0, 8))
+        ttk.Label(amount_row, text="minutes").pack(side="left", padx=(8, 12))
         ttk.Button(
-            quick_frame,
+            amount_row,
             text="All",
             command=lambda: self.amount_var.set("ALL"),
         ).pack(side="left", padx=(0, 6))
         ttk.Button(
-            quick_frame,
+            amount_row,
             text="Reset",
             command=lambda: self.amount_var.set(""),
         ).pack(side="left", padx=(0, 6))
-        for minutes in self.QUICK_MINUTES:
-            ttk.Button(
-                quick_frame,
-                text=f"+{minutes}",
-                width=6,
-                command=lambda minutes=minutes: self.add_minutes(minutes),
-            ).pack(side="left", padx=(0, 6))
-        for minutes in self.QUICK_MINUTES:
-            ttk.Button(
-                quick_frame,
-                text=f"-{minutes}",
-                width=6,
-                command=lambda minutes=minutes: self.add_minutes(-minutes),
-            ).pack(side="left", padx=(0, 6))
 
+        quick_frame = ttk.Frame(body)
+        quick_frame.grid(row=5, column=1, sticky="w", pady=(0, 12))
+        for sign in (1, -1):
+            for minutes in self.QUICK_MINUTES:
+                change = sign * minutes
+                ttk.Button(
+                    quick_frame, text=f"{change:+d}", width=3,
+                    command=lambda delta=change: self.add_minutes(delta),
+                ).pack(side="left", padx=(0, 6))
+
+        summary = ttk.Frame(body)
+        summary.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        summary.columnconfigure(0, weight=1)
+        ttk.Frame(summary, height=1, style="Divider.TFrame").grid(
+            row=0, column=0, columnspan=2, sticky="ew", pady=(0, 10)
+        )
+        self.source_name = ttk.Label(summary, width=1)
+        self.target_name = ttk.Label(summary, width=1)
+        self.source_time = ttk.Label(summary, style="Strong.TLabel")
+        self.target_time = ttk.Label(summary, style="Strong.TLabel")
+        for row, (name, times) in enumerate((
+            (self.source_name, self.source_time), (self.target_name, self.target_time),
+        ), start=1):
+            name.grid(row=row, column=0, sticky="ew", padx=(0, 10), pady=(0, 4))
+            times.grid(row=row, column=1, sticky="e", pady=(0, 4))
+        self.preview_message = ttk.Label(summary, width=1)
+        self.preview_message.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(1, 3))
         ttk.Label(
-            body,
-            text=(
-                "The remaining active time stays on the current task. "
-                "The destination timer starts as if it has already been "
-                "running for the reallocated time."
-            ),
-            wraplength=680,
-        ).grid(row=6, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+            summary, style="Small.TLabel",
+            text="Time spent in this dialog stays on the original task.",
+        ).grid(row=4, column=0, columnspan=2, sticky="w")
+        self.amount_var.trace_add("write", self.update_preview)
+        self.destination_var.trace_add("write", self.update_preview)
+        self.new_task_text.bind("<<Modified>>", self.on_new_task_change)
+        self.update_preview()
 
         button_row = ttk.Frame(body)
         button_row.grid(row=7, column=0, columnspan=2, sticky="e", pady=(4, 0))
@@ -1466,7 +1503,7 @@ class ReallocateTimeDialog(tk.Toplevel):
             self,
             master,
             focus_widget=self.destination_combo if labels else self.new_task_text,
-            min_width=720,
+            min_width=576,
         )
 
     def add_minutes(self, minutes: int) -> None:
@@ -1483,51 +1520,71 @@ class ReallocateTimeDialog(tk.Toplevel):
             "ALL" if seconds == self.active_seconds else str(seconds // 60)
         )
 
-    def _on_save(self) -> None:
-        amount_value = self.amount_var.get().strip()
+    def on_new_task_change(self, event: tk.Event) -> None:
+        if self.new_task_text.edit_modified():
+            self.new_task_text.edit_modified(False)
+            self.update_preview()
+
+    def read_transfer(self) -> TimerTransfer:
+        """Use the same session cutoff and destination checks for preview and submit."""
+        amount = self.amount_var.get().strip()
+        if amount.casefold() == "all":
+            seconds = self.active_seconds
+        else:
+            try:
+                seconds = min(self.active_seconds, int(amount or "0") * 60)
+            except ValueError as exc:
+                raise TodoFormatError("Enter whole minutes or ALL.") from exc
+        if seconds <= 0:
+            raise TodoFormatError("Enter positive whole minutes or ALL.")
+
+        new_text = self.new_task_text.get("1.0", "end").strip()
+        if new_text:
+            destination = parse_todo_line(new_text)
+            if destination.completed or destination.timer_started_at:
+                raise TodoFormatError("Enter an open task without an active timer.")
+            if destination.id in self.task_ids:
+                raise TodoFormatError("This task ID already exists. Choose the existing task.")
+        else:
+            destination = self.destination_labels.get(self.destination_var.get())
+            if destination is None:
+                raise TodoFormatError("Choose an existing task or enter a new task.")
+        return TimerTransfer(destination, create_task=bool(new_text), seconds=seconds)
+
+    def update_preview(self, *_args) -> None:
+        new_text = self.new_task_text.get("1.0", "end").strip()
+        self.destination_combo.configure(
+            state="disabled" if new_text or not self.destination_labels else "readonly"
+        )
         try:
-            reallocated_seconds = min(
-                (
-                    self.active_seconds
-                    if amount_value.casefold() == "all"
-                    else max(0, int(amount_value or "0") * 60)
-                ),
-                self.active_seconds,
-            )
-        except ValueError:
-            messagebox.showerror(
-                APP_TITLE,
-                "Reallocated time must be whole minutes or ALL.",
-                parent=self,
-            )
+            transfer = self.read_transfer()
+        except ValueError as exc:
+            for label in (self.source_name, self.source_time, self.target_name, self.target_time):
+                label.configure(text="")
+            self.preview_message.configure(text=str(exc), style="Muted.TLabel")
             return
-        if reallocated_seconds <= 0:
-            messagebox.showerror(
-                APP_TITLE,
-                "Reallocated time must be greater than zero.",
-                parent=self,
-            )
+        destination = transfer.destination
+        seconds = transfer.seconds
+        source_total = self.source_item.time_spent_seconds + self.active_seconds
+        target_total = destination.time_spent_seconds
+        self.source_name.configure(text=self.source_item.description)
+        self.source_time.configure(
+            text=f"{format_duration(source_total)}  →  {format_duration(source_total - seconds)}"
+        )
+        self.target_name.configure(text=destination.description)
+        self.target_time.configure(
+            text=f"{format_duration(target_total)}  →  {format_duration(target_total + seconds)}"
+        )
+        self.preview_message.configure(
+            text=f"Timer will switch to {destination.description}", style="Active.TLabel"
+        )
+
+    def _on_save(self) -> None:
+        try:
+            self.result = self.read_transfer()
+        except ValueError as exc:
+            messagebox.showerror(APP_TITLE, str(exc), parent=self)
             return
-
-        new_task_text = " ".join(self.new_task_text.get("1.0", "end").split())
-        destination_item = None
-        if not new_task_text:
-            destination_item = self.destination_labels.get(
-                self.destination_var.get()
-            )
-            if destination_item is None:
-                messagebox.showerror(
-                    APP_TITLE,
-                    "Choose an existing task or enter a new task.",
-                    parent=self,
-                )
-                return
-
-        self.result = {
-            "destination_item": destination_item,
-            "new_task_text": new_task_text,
-            "reallocated_seconds": reallocated_seconds,
-        }
         close_modal_dialog(self)
 
 
@@ -1599,6 +1656,14 @@ class TodoTimerApp:
         self.todo_status_var = tk.StringVar(value="")
         self.archive_status_var = tk.StringVar(value="")
         self.idle_status_var = tk.StringVar(value="")
+        self.session_name_var = tk.StringVar(value="No timer running")
+        self.session_time_var = tk.StringVar()
+        self.show_shortcuts_var = tk.BooleanVar(value=False)
+        self.last_stopped: TodoItem | None = None
+        self.hidden_addition: TodoItem | None = None
+        self.deleted_task: DeletedTask | None = None
+        self.todo_save_pending = False
+        self.tree_tip_after: str | None = None
         self._last_saved_column_widths: dict[str, int] = {}
 
         self._build_styles()
@@ -1637,10 +1702,86 @@ class TodoTimerApp:
 
     def _build_styles(self) -> None:
         style = ttk.Style(self.root)
-        try:
+        if "vista" in style.theme_names():
             style.theme_use("vista")
-        except tk.TclError:
-            pass
+        body = tkfont.nametofont("TkDefaultFont", root=self.root)
+        if sys.platform == "win32":
+            size = max(10, body.actual("size"))
+            body.configure(family="Segoe UI", size=size)
+            tkfont.nametofont("TkTextFont", root=self.root).configure(family="Segoe UI", size=size)
+        else:
+            size = body.actual("size")
+
+        def emphasis(points: int) -> tuple:
+            if sys.platform == "win32":
+                return ("Segoe UI Semibold", points)
+            return (body.actual("family"), points, "bold")
+
+        self.strong_font = emphasis(size)
+        height = body.metrics("linespace")
+        gap = round(height / 4)
+        style.configure("TButton", padding=(3 * gap, gap), width=-5)
+        style.configure("TEntry", padding=(2 * gap, gap))
+        style.configure("TCombobox", padding=(2 * gap, gap))
+        style.configure("Strong.TLabel", font=self.strong_font)
+        style.configure("Title.TLabel", font=emphasis(size + 3))
+        style.configure("Session.TLabel", font=emphasis(size + 1))
+        style.configure("Clock.TLabel", font=emphasis(size + 2))
+        style.configure("Small.TLabel", font=(body.actual("family"), size - 1))
+        style.configure("Treeview", font=body, rowheight=height + 3 * gap)
+        style.configure("Treeview.Heading", padding=(gap, gap + 1))
+        style.configure("Treeview.Cell", padding=(5, 0))
+        # Older settings may have been saved with a smaller text size.
+        heading = tkfont.nametofont("TkHeadingFont", root=self.root)
+        self.readable_widths = {
+            key: max(body.measure(sample) + 20, heading.measure(TREE_COLUMN_LABELS[key] + " ↑") + 14)
+            for key, sample in (
+                ("done", ""), ("priority", "A"),
+                ("created", "2000-12-31"), ("lastworked", "not started"),
+                ("spent", "00:00:00 ▶"), ("today", "00:00:00"),
+            )
+        }
+        self.readable_widths["lastworked"] = max(
+            self.readable_widths["lastworked"], self.readable_widths["created"]
+        )
+        style.configure("Muted.TLabel", foreground="#535f6f")
+        style.configure("Active.TLabel", font=self.strong_font, foreground="#116441")
+        if sys.platform == "win32" and self.root.winfo_rgb("SystemWindow") == (65535,) * 3:
+            style.configure(".", background="#f3f4f6", foreground="#19202a")
+            style.configure("Small.TLabel", foreground="#535f6f")
+            style.configure("Clock.TLabel", foreground="#116441")
+            style.configure("Divider.TFrame", background="#c1c7d0")
+            self._style_windows_table(style)
+
+    def _style_windows_table(self, style: ttk.Style) -> None:
+        style.configure("Treeview", background="#ffffff", fieldbackground="#ffffff")
+        style.map("Treeview", background=[("selected", "#dbeafe")],
+                  foreground=[("selected", "#19202a")])
+
+        # Transparent borders let ttk draw each row's own fill, text and focus.
+        self.row_line = tk.PhotoImage(master=self.root, width=32, height=16)
+        self.row_line.put("#e6e9ee", to=(0, 15, 32, 16))
+        self.selected_line = self.row_line.copy()
+        self.selected_line.put("#125ca4", to=(0, 0, 3, 16))
+        style.element_create("Table.rule", "image", self.row_line,
+                             ("selected", self.selected_line), border=(3, 0, 0, 1))
+        style.layout("Treeview.Row", [
+            ("Treeitem.row", {"sticky": "nswe"}),
+            ("Table.rule", {"sticky": "nswe"}),
+        ])
+        self.heading_line = tk.PhotoImage(master=self.root, width=16, height=16)
+        self.heading_line.put("#c1c7d0", to=(0, 15, 16, 16))
+        self.heading_line.put("#c1c7d0", to=(15, 0, 16, 16))
+        style.element_create("Table.dividers", "image", self.heading_line, border=(0, 0, 1, 1))
+        style.configure("Treeview.Heading", background="#eff2f6", padding=(6, 7))
+        style.map("Treeview.Heading", background=[("pressed", "#dbeafe"), ("active", "#e4eefb")])
+        style.layout("Treeview.Heading", [
+            ("Treeheading.cell", {"sticky": "nswe"}),
+            ("Table.dividers", {"sticky": "nswe"}),
+            ("Treeheading.padding", {"sticky": "nswe", "children": [
+                ("Treeheading.text", {"sticky": "we"}),
+            ]}),
+        ])
 
     def _build_menu(self) -> None:
         menu = tk.Menu(self.root)
@@ -1740,7 +1881,9 @@ class TodoTimerApp:
             accelerator=shortcut_label("open_first_link"),
             command=self.open_first_link,
         )
+        task_menu.add_command(label="Copy as todo.txt", command=self.copy_task_line)
         menu.add_cascade(label="Task", menu=task_menu)
+        self.task_menu = task_menu
 
         sort_menu = tk.Menu(menu, tearoff=False)
         self.sort_var = tk.StringVar(value=self.sort_mode)
@@ -1764,6 +1907,14 @@ class TodoTimerApp:
             label="Show completed tasks",
             variable=self.show_completed_var,
             command=self.refresh_tree,
+        )
+        view_menu.add_checkbutton(
+            label="Show shortcuts", variable=self.show_shortcuts_var,
+            command=self.update_shortcuts,
+        )
+        view_menu.add_command(
+            label="Find task", command=self.focus_filter,
+            accelerator=shortcut_label("find_task"),
         )
         view_menu.add_separator()
         view_menu.add_command(
@@ -1799,30 +1950,43 @@ class TodoTimerApp:
         self.root.config(menu=menu)
 
     def _build_ui(self) -> None:
-        outer = ttk.Frame(self.root, padding=8)
+        outer = ttk.Frame(self.root, padding=(12, 10, 12, 8))
         outer.pack(fill="both", expand=True)
         outer.columnconfigure(0, weight=1)
         outer.rowconfigure(1, weight=1)
+        self._build_quick_add(outer)
+        self._build_task_table(outer)
+        self._build_filter(outer)
+        self._build_session(outer)
+        self._build_status(outer)
+        self._build_shortcut_row(outer)
 
+    def _build_quick_add(self, outer: ttk.Frame) -> None:
         add_frame = ttk.Frame(outer)
-        add_frame.grid(row=0, column=0, sticky="ew", pady=(0, 0))
+        add_frame.grid(row=0, column=0, sticky="ew")
         add_frame.columnconfigure(0, weight=1)
 
+        hint = ttk.Frame(add_frame)
+        hint.grid(row=0, column=0, sticky="w", pady=(0, 5))
+        ttk.Label(hint, text="New task", style="Strong.TLabel").pack(side="left", padx=(0, 8))
         ttk.Label(
-            add_frame,
-            text=(
-                f"<{shortcut_label('new_task')}> to add new task | "
-                f"<{shortcut_label('submit_task')}> when done | "
-                "<Esc> to cancel"
-            ),
-        ).grid(row=0, column=0, sticky="ew", padx=0, pady=0)
+            hint, style="Small.TLabel",
+            text=f"{shortcut_label('new_task')}     ·     "
+                 f"{shortcut_label('submit_task')} to add     ·     Esc to return",
+        ).pack(side="left")
 
         self.quick_add_var = tk.StringVar()
         self.quick_add_entry = ttk.Entry(
             add_frame, textvariable=self.quick_add_var
         )
         self.quick_add_entry.grid(
-            row=1, column=0, sticky="ew", padx=0, pady=(0, 5)
+            row=1, column=0, sticky="ew", padx=0, pady=(0, 9)
+        )
+        ttk.Button(add_frame, text="Add", command=self.quick_add).grid(
+            row=1, column=1, padx=6, pady=(0, 9)
+        )
+        ttk.Button(add_frame, text="Add & start", command=lambda: self.quick_add(start=True)).grid(
+            row=1, column=2, pady=(0, 9)
         )
         for sequence in shortcut_sequences("submit_task"):
             self.quick_add_entry.bind(
@@ -1833,27 +1997,32 @@ class TodoTimerApp:
             lambda event: self.tree.focus_set() or "break",
         )
 
+    def _build_shortcut_row(self, outer: ttk.Frame) -> None:
+        self.shortcut_frame = ttk.Frame(outer)
+        self.shortcut_frame.grid(row=6, column=0, sticky="ew", pady=(4, 0))
+        self.update_shortcuts()
+        shortcut_text = ttk.Label(
+            self.shortcut_frame,
+            text=(
+                f"{shortcut_label('find_task')}  Find      "
+                f"{shortcut_label('toggle_timer')}  Start / stop      "
+                f"{shortcut_label('reallocate_time')}  Reallocate      "
+                f"{shortcut_label('edit_task')}  Edit      "
+                f"{shortcut_label('toggle_complete')}  Complete      "
+                f"{shortcut_label('delete_task')}  Delete      "
+                "Right-click for more"
+            ), style="Small.TLabel",
+        )
+        shortcut_text.pack(side="left")
+        self.shortcut_frame.bind(
+            "<Configure>", lambda event: shortcut_text.configure(wraplength=max(1, event.width - 4))
+        )
+
+    def _build_task_table(self, outer: ttk.Frame) -> None:
         table_frame = ttk.Frame(outer)
         table_frame.grid(row=1, column=0, sticky="nsew")
         table_frame.columnconfigure(0, weight=1)
         table_frame.rowconfigure(0, weight=1)
-
-        shortcut_frame = ttk.Frame(outer)
-        shortcut_frame.grid(row=4, column=0, sticky="ew", pady=(3, 0))
-        ttk.Label(
-            shortcut_frame,
-            text=(
-                f"[{shortcut_label('toggle_timer')}] start/stop timer | "
-                f"[{shortcut_label('adjust_time')}] adjust time | "
-                f"[{shortcut_label('reallocate_time')}] reallocate time | "
-                f"[{shortcut_label('edit_task')}] edit entry | "
-                f"[{shortcut_label('append_note')}] append note | "
-                f"[{shortcut_label('open_first_link')}] open first link | "
-                f"[{shortcut_label('toggle_complete')}] mark complete | "
-                f"[{shortcut_label('delete_task')}] delete task"
-            ),
-        ).grid(row=0, column=0, sticky="w")
-
         self.tree = ttk.Treeview(
             table_frame,
             columns=TREE_COLUMNS,
@@ -1883,11 +2052,18 @@ class TodoTimerApp:
         y_scroll.grid(row=0, column=1, sticky="ns")
         self.tree.configure(yscrollcommand=y_scroll.set)
 
-        self.tree.tag_configure("completed", foreground="#7a7a7a")
-        self.tree.tag_configure("running", font=("Segoe UI", 9, "bold"))
+        self.tree.tag_configure("completed", foreground="#637080")
+        self.tree.tag_configure("running", background="#e3f5eb", font=self.strong_font)
+        self.tree_tip = ToolTip(self.tree)
+        self.tree.bind("<Motion>", self.queue_tree_tip)
+        for sequence in ("<Leave>", "<ButtonPress>", "<MouseWheel>", "<KeyPress>"):
+            self.tree.bind(sequence, self.hide_tree_tip, add="+")
+        self.tree.bind("<Button-2>" if sys.platform == "darwin" else "<Button-3>", self.open_task_menu)
+        self.tree.bind("<Shift-F10>", lambda event: self.open_task_menu())
 
+    def _build_filter(self, outer: ttk.Frame) -> None:
         filter_frame = ttk.Frame(outer)
-        filter_frame.grid(row=2, column=0, sticky="ew", pady=(8, 0))
+        filter_frame.grid(row=2, column=0, sticky="ew", pady=(10, 0))
         filter_frame.columnconfigure(1, weight=1)
         ttk.Label(filter_frame, text="Match").grid(
             row=0, column=0, sticky="w", padx=(0, 8)
@@ -1897,44 +2073,81 @@ class TodoTimerApp:
             textvariable=self.project_filter_var,
         )
         self.project_filter_entry.grid(row=0, column=1, sticky="ew")
-        self.project_filter_entry.bind(
-            "<Escape>",
-            lambda event: self.clear_project_filter() or "break",
-        )
+        self.project_filter_entry.bind("<Escape>", self.leave_filter)
+        self.project_filter_entry.bind("<Down>", self.focus_results)
         self.project_filter_var.trace_add(
-            "write",
-            lambda *args: self.on_project_filter_changed(),
+            "write", lambda *args: self.on_project_filter_changed()
         )
+        ttk.Button(filter_frame, text="Clear", command=self.leave_filter).grid(
+            row=0, column=2, padx=(5, 10)
+        )
+        ttk.Label(filter_frame, textvariable=self.filter_status_var, style="Muted.TLabel").grid(row=0, column=3)
+        ttk.Checkbutton(
+            filter_frame, text="Show completed", variable=self.show_completed_var,
+            command=self.refresh_tree,
+        ).grid(row=0, column=4, padx=(14, 0))
 
-        filter_status_frame = ttk.Frame(outer)
-        filter_status_frame.grid(row=3, column=0, sticky="ew", pady=(3, 0))
-        filter_status_frame.columnconfigure(0, weight=1)
-        ttk.Label(
-            filter_status_frame,
-            textvariable=self.filter_status_var,
-        ).grid(row=0, column=0, sticky="w")
+    def _build_session(self, outer: ttk.Frame) -> None:
+        ttk.Frame(outer, height=1, style="Divider.TFrame").grid(
+            row=3, column=0, sticky="ew", pady=(10, 9)
+        )
+        session = ttk.Frame(outer)
+        session.grid(row=4, column=0, sticky="ew")
+        session.columnconfigure(0, weight=1)
+        self.session_label = ttk.Label(
+            session, textvariable=self.session_name_var, width=1,
+            style="Session.TLabel",
+        )
+        self.session_label.grid(row=0, column=0, sticky="ew")
+        self.session_tip = ToolTip(self.session_label)
+        self.session_clock = ttk.Label(
+            session, textvariable=self.session_time_var, style="Clock.TLabel"
+        )
+        self.session_clock.grid(row=0, column=1, padx=12)
+        self.timer_controls = ttk.Frame(session)
+        self.timer_controls.grid(row=0, column=2, sticky="e")
+        self.session_actions = ttk.Frame(self.timer_controls)
+        self.session_actions.grid(row=0, column=0, sticky="e")
+        for label, command in (
+            ("Show", self.show_running_timer),
+            ("Stop timer", self.stop_running_timer),
+            ("Reallocate time…", self.reallocate_time_selected),
+        ):
+            ttk.Button(self.session_actions, text=label, command=command).pack(
+                side="left", padx=(5, 0)
+            )
+        self.resume_button = ttk.Button(self.timer_controls, text="Resume", command=self.resume_last_timer)
+        self.resume_button.grid(row=0, column=0, sticky="e")
+        self.resume_button.grid_remove()
+        self.session_actions.grid_remove()
+        self.session_details = ttk.Label(
+            session, textvariable=self.idle_status_var, style="Small.TLabel", width=1
+        )
+        self.session_details.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(3, 4))
+        self.session_details.bind(
+            "<Configure>", lambda event: self.session_details.configure(wraplength=max(1, event.width - 4))
+        )
+        session.bind("<Configure>", self.layout_session)
 
-        idle_status_frame = ttk.Frame(outer)
-        idle_status_frame.grid(row=5, column=0, sticky="ew", pady=(3, 0))
-        idle_status_frame.columnconfigure(0, weight=1)
-        ttk.Label(
-            idle_status_frame,
-            textvariable=self.idle_status_var,
-        ).grid(row=0, column=0, sticky="w")
-
+    def _build_status(self, outer: ttk.Frame) -> None:
         status_frame = ttk.Frame(outer)
-        status_frame.grid(row=6, column=0, sticky="ew", pady=(3, 0))
+        status_frame.grid(row=5, column=0, sticky="ew", pady=(6, 0))
         status_frame.columnconfigure(0, weight=1)
-        ttk.Label(status_frame, textvariable=self.status_var).grid(
-            row=0, column=0, sticky="w"
-        )
-
-        connection_frame = ttk.Frame(outer)
-        connection_frame.grid(row=7, column=0, sticky="ew", pady=(3, 0))
-        connection_frame.columnconfigure(3, weight=1)
+        status = ttk.Label(status_frame, textvariable=self.status_var, width=1, style="Small.TLabel")
+        status.grid(row=0, column=0, sticky="ew")
+        self.status_tip = ToolTip(status, self.status_var.get())
+        self.status_var.trace_add("write", self.on_status_changed)
+        self.show_added_button = ttk.Button(status_frame, text="Show task", command=self.show_added_task)
+        self.show_added_button.grid(row=0, column=1, padx=(0, 8))
+        self.show_added_button.grid_remove()
+        self.undo_button = ttk.Button(status_frame, text="Undo", command=self.undo_delete)
+        self.undo_button.grid(row=0, column=1, padx=(0, 8))
+        self.undo_button.grid_remove()
+        connection_frame = ttk.Frame(status_frame)
+        connection_frame.grid(row=0, column=2, sticky="e")
         self.config_status_label = ttk.Label(
             connection_frame,
-            textvariable=self.config_status_var,
+            textvariable=self.config_status_var, style="Small.TLabel",
             cursor="hand2",
         )
         self.config_status_label.grid(row=0, column=0, sticky="w")
@@ -1948,10 +2161,10 @@ class TodoTimerApp:
         self.config_status_tooltip = ToolTip(self.config_status_label)
         self.todo_status_label = ttk.Label(
             connection_frame,
-            textvariable=self.todo_status_var,
+            textvariable=self.todo_status_var, style="Small.TLabel",
             cursor="hand2",
         )
-        self.todo_status_label.grid(row=0, column=1, sticky="w", padx=(3, 0))
+        self.todo_status_label.grid(row=0, column=1, sticky="w", padx=(12, 0))
         self.todo_status_label.bind(
             "<Button-1>",
             lambda event: self.open_status_file(
@@ -1962,10 +2175,10 @@ class TodoTimerApp:
         self.todo_status_tooltip = ToolTip(self.todo_status_label)
         self.archive_status_label = ttk.Label(
             connection_frame,
-            textvariable=self.archive_status_var,
+            textvariable=self.archive_status_var, style="Small.TLabel",
             cursor="hand2",
         )
-        self.archive_status_label.grid(row=0, column=2, sticky="w", padx=(3, 0))
+        self.archive_status_label.grid(row=0, column=2, sticky="w", padx=(12, 0))
         self.archive_status_label.bind(
             "<Button-1>",
             lambda event: self.open_status_file(
@@ -1975,7 +2188,123 @@ class TodoTimerApp:
         )
         self.archive_status_tooltip = ToolTip(self.archive_status_label)
 
+    def layout_session(self, event: tk.Event) -> None:
+        # At large text sizes, put the actions beside the detail line to leave room for the title.
+        compact = event.width < self.root.winfo_fpixels("7.5i")
+        self.session_label.grid_configure(columnspan=2 if compact else 1)
+        self.session_clock.grid_configure(
+            column=2 if compact else 1, sticky="e", padx=0 if compact else 12
+        )
+        self.timer_controls.grid_configure(row=1 if compact else 0)
+        self.session_details.grid_configure(columnspan=2 if compact else 3)
+
+    def update_shortcuts(self) -> None:
+        if self.show_shortcuts_var.get():
+            self.shortcut_frame.grid()
+        else:
+            self.shortcut_frame.grid_remove()
+
+    def on_status_changed(self, *_args) -> None:
+        self.status_tip.set_text(self.status_var.get())
+        self.deleted_task = None
+        self.undo_button.grid_remove()
+        self.hidden_addition = None
+        self.show_added_button.grid_remove()
+
+    def show_added_task(self) -> None:
+        if self.hidden_addition is not None:
+            self.reveal_task(self.hidden_addition)
+
+    def reveal_task(self, item: TodoItem) -> None:
+        if item.completed:
+            self.show_completed_var.set(True)
+        if not self.item_matches_project_filter(item, self.project_filter_terms()):
+            self.clear_project_filter()
+        self.refresh_tree(select_item_id=item.id)
+        self.tree.focus_set()
+
+    def focus_filter(self) -> None:
+        self.project_filter_entry.focus_set()
+        self.project_filter_entry.selection_range(0, "end")
+
+    def focus_results(self, _event=None) -> str:
+        rows = self.tree.get_children()
+        if rows:
+            selected = self.tree.selection()
+            target = selected[0] if selected else rows[0]
+            self.tree.selection_set(target)
+            self.tree.focus(target)
+            self.tree.see(target)
+        self.tree.focus_set()
+        return "break"
+
+    def leave_filter(self, _event=None) -> str:
+        self.clear_project_filter()
+        return self.focus_results()
+
+    def open_task_menu(self, event=None) -> str:
+        self.hide_tree_tip()
+        if event is not None:
+            if self.tree.identify_region(event.x, event.y) != "cell":
+                return "break"
+            target = self.tree.identify_row(event.y)
+            self.tree.selection_set(target)
+            self.tree.focus(target)
+            x, y = event.x_root, event.y_root
+        else:
+            item = self.selected_item()
+            if not item:
+                return "break"
+            self.tree.see(item.id)
+            bounds = self.tree.bbox(item.id, "task")
+            if not bounds:
+                return "break"
+            x = self.tree.winfo_rootx() + bounds[0]
+            y = self.tree.winfo_rooty() + bounds[1] + bounds[3]
+        self.tree.focus_set()
+        try:
+            self.task_menu.tk_popup(x, y)
+        finally:
+            self.task_menu.grab_release()
+        return "break"
+
+    def copy_task_line(self) -> None:
+        item = self.selected_item()
+        if item:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(serialize_todo_line(item))
+            self.status_var.set("Copied todo.txt line.")
+
+    def hide_tree_tip(self, _event=None) -> None:
+        if self.tree_tip_after is not None:
+            self.tree.after_cancel(self.tree_tip_after)
+            self.tree_tip_after = None
+        self.tree_tip.hide()
+        self.tree_tip.set_text("")
+
+    def queue_tree_tip(self, event: tk.Event) -> None:
+        self.hide_tree_tip()
+
+        def show() -> None:
+            self.tree_tip_after = None
+            column = self.tree_column_from_event(event)
+            region = self.tree.identify_region(event.x, event.y)
+            if region == "heading" and column:
+                text = COLUMN_TIPS[column]
+            elif region == "cell" and column in ("projects", "task"):
+                item_id = self.tree.identify_row(event.y)
+                if not item_id:
+                    return
+                text = self.store.get_by_id(item_id).description
+            else:
+                return
+            self.tree_tip.set_text(text)
+            self.tree_tip.show(event)
+
+        self.tree_tip_after = self.tree.after(500, show)
+
     def _bind_shortcuts(self) -> None:
+        self.bind_app_shortcut("find_task", self.focus_filter)
         self.bind_app_shortcut("open_file", self.choose_file)
         self.bind_app_shortcut("save_file", self.save_file)
         self.bind_app_shortcut("reload_file", self.reload_file)
@@ -2124,6 +2453,8 @@ class TodoTimerApp:
         """Stores the current todo.txt file as the external-change baseline."""
         if self.store.path is None:
             return
+        self.todo_save_pending = False
+        self.deleted_task = None
         try:
             self.todo_shadow.write_baseline(self.store.path, self.store.loaded_content)
         except OSError as exc:
@@ -2226,9 +2557,11 @@ class TodoTimerApp:
         """Return False if a conflict led to cancellation or reload."""
         try:
             if not self.confirm_todo_save_target_is_current():
+                self.todo_save_pending = self.store.has_unsaved_changes
                 return False
             self.store.save()
         except (OSError, ValueError):
+            self.todo_save_pending = True
             self.refresh_tree()
             self.status_var.set("Changes are unsaved. Use Save to retry.")
             raise
@@ -2397,20 +2730,6 @@ class TodoTimerApp:
         else:
             self.config.worked_today_active_started_at.pop(key, None)
 
-    def stop_other_task_timers(
-        self,
-        except_item_id: str,
-        now: datetime,
-    ) -> list[TodoItem]:
-        for item in self.store.running_items():
-            if item.id == except_item_id:
-                continue
-            self.finish_worked_today_segment(item, now)
-        return self.store.stop_all_timers(
-            except_item_id=except_item_id,
-            now=now,
-        )
-
     @staticmethod
     def normalized_tree_column_widths(raw_widths: object) -> dict[str, int]:
         if not isinstance(raw_widths, dict):
@@ -2428,10 +2747,8 @@ class TodoTimerApp:
         return widths
 
     def tree_column_width(self, column: str) -> int:
-        return self.config.column_widths.get(
-            column,
-            TREE_COLUMN_WIDTHS[column],
-        )
+        width = self.config.column_widths.get(column, TREE_COLUMN_WIDTHS[column])
+        return max(width, self.readable_widths.get(column, 0))
 
     def current_tree_column_widths(self) -> dict[str, int]:
         return {
@@ -3009,17 +3326,22 @@ class TodoTimerApp:
             show_result,
         )
 
-    def quick_add(self) -> None:
+    def quick_add(self, *, start: bool = False) -> None:
         text = self.quick_add_var.get().strip()
         if not text:
             return
         try:
             self.ensure_file_loaded()
-            item = self.store.add_from_text(text)
+            item = parse_todo_line(text)
+            if start and item.completed:
+                raise TodoFormatError("Only open tasks can be started.")
+            self.store.add_item(item)
             if not item.creation_date and not item.completed:
                 item.creation_date = self.today_string()
             if item.timer_started_at:
                 self.restore_daily_timers()
+            elif start:
+                self.start_task_timer(item, datetime.now())
             try:
                 if not self.save_todo_file():
                     return
@@ -3027,9 +3349,17 @@ class TodoTimerApp:
                 # Keep the draft only if a reload actually discarded the addition.
                 if item in self.store.items:
                     self.quick_add_var.set("")
+            if start:
+                self.save_current_config()
             self.refresh_tree(select_item_id=item.id)
             self.tree.focus_set()
-            self.status_var.set("Task added.")
+            message = "Task added and timer started" if start else "Task added"
+            if self.tree.exists(item.id):
+                self.status_var.set(message + ".")
+            else:
+                self.status_var.set(message + ", hidden by current filter.")
+                self.hidden_addition = item
+                self.show_added_button.grid()
         except Exception as exc:
             messagebox.showerror(
                 APP_TITLE, f"Could not add task:\n{exc}", parent=self.root
@@ -3127,12 +3457,15 @@ class TodoTimerApp:
         try:
             if item.timer_started_at is not None:
                 self.finish_worked_today_segment(item, datetime.now())
+            target = item.id
+            if not item.completed and not self.show_completed_var.get():
+                target = self.tree.next(item.id) or self.tree.prev(item.id) or None
             self.store.toggle_complete(item.id, today=self.today_string())
             if not self.save_todo_file():
                 return
             self.save_current_config()
-            self.refresh_tree(select_item_id=item.id)
-            self.status_var.set("Completion toggled.")
+            self.refresh_tree(select_item_id=target)
+            self.status_var.set("Task completed." if item.completed else "Task reopened.")
         except Exception as exc:
             messagebox.showerror(
                 APP_TITLE,
@@ -3151,6 +3484,9 @@ class TodoTimerApp:
         ):
             return
         try:
+            now = datetime.now()
+            daily_seconds = self.current_worked_today_seconds(item, now)
+            position = self.store.items.index(item)
             signature = self.worked_today_task_signature(item)
             self.config.worked_today_seconds.pop(signature, None)
             self.config.worked_today_active_started_at.pop(signature, None)
@@ -3159,19 +3495,80 @@ class TodoTimerApp:
                 return
             self.save_current_config()
             self.refresh_tree()
+            item.stop_timer(now)
             self.status_var.set("Task deleted.")
+            self.deleted_task = DeletedTask(item, position, now.date(), daily_seconds)
+            self.undo_button.grid()
         except Exception as exc:
             messagebox.showerror(
                 APP_TITLE, f"Could not delete task:\n{exc}", parent=self.root
             )
 
-    def toggle_timer_selected(self) -> None:
-        item = self.selected_item()
-        if item is None:
+    def undo_delete(self) -> None:
+        deleted = self.deleted_task
+        if deleted is None:
+            return
+        item = deleted.item
+        if any(task.id == item.id for task in self.store.items):
+            self.status_var.set("Task already exists.")
             return
         try:
+            self.deleted_task = None
+            self.undo_button.grid_remove()
+            self.store.items.insert(deleted.position, item)
+            for index, task in enumerate(self.store.items):
+                task.line_index = index
+            now = datetime.now()
+            if now.date() == deleted.day:
+                self.set_worked_today_total(item, deleted.worked_today, now)
+            if not self.save_todo_file():
+                return
+            self.reveal_task(item)
+            self.status_var.set("Task restored.")
+            self.save_current_config()
+        except (OSError, ValueError) as exc:
+            messagebox.showerror(APP_TITLE, f"Could not restore task. {exc}", parent=self.root)
+
+    def running_task(self) -> TodoItem | None:
+        running = self.store.running_items()
+        return running[0] if len(running) == 1 else None
+
+    def show_running_timer(self) -> None:
+        item = self.running_task()
+        if item:
+            self.reveal_task(item)
+
+    def stop_running_timer(self) -> None:
+        item = self.running_task()
+        if item:
+            self.toggle_task_timer(item, keep_selection=True)
+
+    def resume_last_timer(self) -> None:
+        item = self.last_stopped
+        if item and not item.completed and not self.store.running_items():
+            if any(current is item for current in self.store.items):
+                self.toggle_task_timer(item, keep_selection=True)
+
+    def start_task_timer(self, item: TodoItem, now: datetime) -> bool:
+        """Close daily segments before TodoStore switches the active timer."""
+        previous = self.store.running_items()
+        for running in previous:
+            self.finish_worked_today_segment(running, now)
+        self.check_in_prompt_buckets.pop(item.id, None)
+        self.store.start_timer(item.id, now=now)
+        self.start_worked_today_segment(item, now)
+        self.last_stopped = None
+        return bool(previous)
+
+    def toggle_timer_selected(self) -> None:
+        item = self.selected_item()
+        if item is not None:
+            self.toggle_task_timer(item)
+
+    def toggle_task_timer(self, item: TodoItem, *, keep_selection: bool = False) -> None:
+        try:
             self.ensure_file_loaded()
-            if item.completed:
+            if item.completed and item.timer_started_at is None:
                 messagebox.showinfo(
                     APP_TITLE,
                     "Reopen the task before timing it.",
@@ -3180,27 +3577,18 @@ class TodoTimerApp:
                 return
             now = datetime.now()
             if item.timer_started_at is None:
-                stopped = self.stop_other_task_timers(item.id, now)
-                self.check_in_prompt_buckets.pop(item.id, None)
-                self.store.start_timer(item.id, now=now)
-                self.start_worked_today_segment(item, now)
-                if not self.save_todo_file():
-                    return
-                self.save_current_config()
-                if stopped:
-                    self.status_var.set(
-                        "Started timer and stopped another running timer."
-                    )
-                else:
-                    self.status_var.set("Timer started.")
+                switched = self.start_task_timer(item, now)
+                message = "Switched timers." if switched else "Timer started."
             else:
                 self.finish_worked_today_segment(item, now)
                 self.store.stop_timer(item.id, now=now)
-                if not self.save_todo_file():
-                    return
-                self.save_current_config()
-                self.status_var.set("Timer stopped.")
-            self.refresh_tree(select_item_id=item.id)
+                self.last_stopped = item
+                message = "Timer stopped."
+            if not self.save_todo_file():
+                return
+            self.refresh_tree(select_item_id=None if keep_selection else item.id)
+            self.status_var.set(message)
+            self.save_current_config()
         except Exception as exc:
             messagebox.showerror(
                 APP_TITLE, f"Could not toggle timer:\n{exc}", parent=self.root
@@ -3274,47 +3662,28 @@ class TodoTimerApp:
                 )
                 return
 
-            destination_items = [
-                item
-                for item in self.store.items
-                if item.id != source_item.id and not item.completed
-            ]
             selected_destination = self.selected_item()
-            selected_destination_id = (
-                selected_destination.id
-                if (
-                    selected_destination is not None
-                    and selected_destination.id != source_item.id
-                    and not selected_destination.completed
-                )
-                else None
-            )
             dialog = ReallocateTimeDialog(
                 self.root,
                 source_item,
-                destination_items,
+                self.store.items,
                 active_seconds,
-                selected_destination_id=selected_destination_id,
+                selected_destination_id=selected_destination.id if selected_destination else None,
             )
             self.root.wait_window(dialog)
             if not dialog.result:
                 return
 
-            destination_item = dialog.result["destination_item"]
-            new_task_text = str(dialog.result["new_task_text"])
-            if destination_item is None:
-                destination_item = self.store.add_from_text(new_task_text)
-                if destination_item.completed:
-                    self.store.delete_item(destination_item.id)
-                    raise RuntimeError("Destination task cannot be completed.")
+            destination_item = dialog.result.destination
+            if dialog.result.create_task:
                 if not destination_item.creation_date:
                     destination_item.creation_date = self.today_string()
-                destination_item = self.store.get_by_id(destination_item.id)
+                self.store.add_item(destination_item)
 
             transferred = self.apply_timer_reallocation(
                 source_item,
                 destination_item,
-                int(dialog.result["reallocated_seconds"]),
+                dialog.result.seconds,
                 now=datetime.now(),
             )
             self.check_in_prompt_buckets.pop(source_item.id, None)
@@ -3574,6 +3943,7 @@ class TodoTimerApp:
             self.tree.heading(
                 column,
                 text=label,
+                anchor=TREE_COLUMN_OPTIONS[column][1],
             )
 
     def tree_column_from_event(self, event: tk.Event[ttk.Treeview]) -> str | None:
@@ -3628,17 +3998,6 @@ class TodoTimerApp:
         }
         return sorted(items, key=keys[column], reverse=self.column_sort_direction == "desc")
 
-    def current_sort_description(self) -> str:
-        if not self.column_sort_column:
-            return self.sort_mode
-        label = TREE_COLUMN_LABELS[self.column_sort_column]
-        direction = (
-            "ascending"
-            if self.column_sort_direction == "asc"
-            else "descending"
-        )
-        return f"{label} {direction}"
-
     def on_sort_changed(self) -> None:
         self.sort_mode = self.sort_var.get()
         self.column_sort_column = ""
@@ -3648,6 +4007,7 @@ class TodoTimerApp:
         self.refresh_tree()
 
     def refresh_tree(self, select_item_id: str | None = None) -> None:
+        self.hide_tree_tip()
         current_selection = select_item_id or (
             self.tree.selection()[0] if self.tree.selection() else None
         )
@@ -3677,11 +4037,12 @@ class TodoTimerApp:
                 ]
                 if active
             )
-            last_worked = (
-                item.last_worked_at.strftime("%Y-%m-%d")
-                if item.last_worked_at
-                else "not started"
-            )
+            if item.timer_started_at:
+                last_worked = "Running"
+            elif item.last_worked_at:
+                last_worked = item.last_worked_at.strftime("%Y-%m-%d")
+            else:
+                last_worked = "not started"
             spent = format_duration(item.total_elapsed_seconds(now))
             worked_today_seconds = self.current_worked_today_seconds(
                 item,
@@ -3714,126 +4075,89 @@ class TodoTimerApp:
             self.tree.focus(current_selection)
             self.tree.see(current_selection)
 
-        total = len(self.store.items)
-        complete = sum(item.completed for item in self.store.items)
-        incomplete = total - complete
-        visible_total = len(visible_by_completion)
-        self.status_var.set(
-            f"Tasks: {total} total | {incomplete} incomplete | "
-            f"{complete} complete | Sort: {self.current_sort_description()}"
-        )
-        filter_text = self.project_filter_var.get().strip()
-        if filter_text:
-            self.filter_status_var.set(
-                f"Showing {len(items)} of {visible_total} tasks matching: {filter_text}"
-            )
-        else:
-            self.filter_status_var.set(
-                f"Showing {len(items)} of {visible_total} tasks."
-            )
+        self.filter_status_var.set(f"{len(items)} of {len(self.store.items)} tasks")
+        if self.hidden_addition is not None and (
+            self.tree.exists(self.hidden_addition.id)
+            or not any(item is self.hidden_addition for item in self.store.items)
+        ):
+            self.status_var.set("Ready.")
+        self._update_idle_status()
 
     def update_connection_status(self) -> None:
         config_ok = self.config_store.loaded
-        self.config_status_var.set(
-            f"{chr(0x2713) if config_ok else '!'} Config: "
-            f"{self.config_store.path.name}"
-        )
+        self.config_status_var.set(("✓ " if config_ok else "! ") + self.config_store.path.name)
         self.config_status_tooltip.set_text(
             f"Config: {self.config_store.path}\n{self.config_store.load_message}"
         )
         self.config_status_label.configure(
-            foreground="#107c10" if config_ok else "#8a6d00"
+            foreground="#526270" if config_ok else "#8a6d00"
         )
 
         todo_path = self.path_var.get().strip()
         todo_ok = bool(todo_path) and Path(todo_path).exists()
         todo_name = Path(todo_path).name if todo_path else "not loaded"
-        self.todo_status_var.set(
-            f"{chr(0x2713) if todo_ok else '!'} todo.txt: {todo_name}"
-        )
+        if self.todo_save_pending:
+            todo_ok = False
+            todo_name += " (unsaved)"
+        self.todo_status_var.set(("✓ " if todo_ok else "! ") + todo_name)
         self.todo_status_tooltip.set_text(
             f"todo.txt: {todo_path if todo_path else 'not loaded'}"
         )
         self.todo_status_label.configure(
-            foreground="#107c10" if todo_ok else "#8a6d00"
+            foreground="#526270" if todo_ok else "#8a6d00"
         )
 
         archive_path = self.archive_path_var.get().strip()
         archive_ok = bool(archive_path) and Path(archive_path).exists()
         archive_name = Path(archive_path).name if archive_path else "not set"
-        self.archive_status_var.set(
-            f"{chr(0x2713) if archive_ok else '!'} archive.txt: {archive_name}"
-        )
+        self.archive_status_var.set(("✓ " if archive_ok else "! ") + archive_name)
         self.archive_status_tooltip.set_text(
             f"archive.txt: {archive_path if archive_path else 'not set'}"
         )
         self.archive_status_label.configure(
-            foreground="#107c10" if archive_ok else "#8a6d00"
+            foreground="#526270" if archive_ok else "#8a6d00"
         )
 
     def _update_idle_status(self) -> None:
         now = datetime.now()
-        running_items = self.store.running_items()
-        active_items = [
-            item
-            for item in running_items
-            if not item.completed and item.timer_started_at is not None
-        ]
-        current_session = "--"
-        if active_items:
-            current_session = format_duration(
-                int((now - active_items[0].timer_started_at).total_seconds())
-            )
-        today_total = format_duration(self.total_worked_today_seconds(now))
-        check_in_status = self._check_in_status_text(running_items)
-        status_prefix = (
-            f"Current session: {current_session} | "
-            f"Time worked today: {today_total} | "
-        )
-        if not running_items:
-            self.idle_status_var.set(
-                f"{status_prefix}{check_in_status}"
-            )
-            return
-        idle_seconds = self._current_idle_seconds()
-        if idle_seconds is None:
-            self.idle_status_var.set(
-                status_prefix +
-                "Idle: unavailable | "
-                "Pauses in: unavailable | "
-                f"{check_in_status}"
-            )
-            return
-        threshold_seconds = self.idle_timeout_minutes * 60
-        remaining_seconds = max(0, threshold_seconds - idle_seconds)
-        self.idle_status_var.set(
-            status_prefix +
-            "Idle: "
-            f"{format_duration(idle_seconds)} | "
-            f"Pauses in: {format_duration(remaining_seconds)} | "
-            f"{check_in_status}"
-        )
-
-    def _check_in_status_text(self, running_items: list[TodoItem]) -> str:
-        if self.check_in_interval_minutes <= 0:
-            return "Time until check-in: disabled"
-
-        active_items = [
-            item
-            for item in running_items
-            if not item.completed and item.timer_started_at is not None
-        ]
-        if len(active_items) != 1:
-            return "Time until check-in: no running timer"
-
-        interval_seconds = self.check_in_interval_minutes * 60
-        started_at = active_items[0].timer_started_at
-        elapsed_seconds = max(
-            0,
-            int((datetime.now() - started_at).total_seconds()),
-        )
-        remaining_seconds = interval_seconds - (elapsed_seconds % interval_seconds)
-        return f"Time until check-in: {format_duration(remaining_seconds)}"
+        running = self.store.running_items()
+        item = running[0] if len(running) == 1 else None
+        parts = [f"Today   {format_duration(self.total_worked_today_seconds(now))}"]
+        if item and item.timer_started_at:
+            self.resume_button.grid_remove()
+            self.session_actions.grid()
+            hidden = " (filtered out)" if not self.tree.exists(item.id) else ""
+            self.session_name_var.set(f"▶  Running{hidden}     {item.description}")
+            self.session_label.configure(foreground="#116441")
+            elapsed = max(0, int((now - item.timer_started_at).total_seconds()))
+            self.session_time_var.set(format_duration(elapsed))
+            idle = self._current_idle_seconds()
+            if idle is None:
+                parts.append("Idle time unavailable")
+            else:
+                until_pause = max(0, self.idle_timeout_minutes * 60 - idle)
+                parts.append(f"Idle pause in {format_duration(until_pause)}")
+            if self.check_in_interval_minutes > 0:
+                interval = self.check_in_interval_minutes * 60
+                until_check_in = interval - elapsed % interval
+                parts.append(f"Time until check-in: {format_duration(until_check_in)}")
+        else:
+            self.session_actions.grid_remove()
+            self.session_label.configure(foreground="#505860")
+            self.session_time_var.set("")
+            last = self.last_stopped
+            if running:
+                self.session_name_var.set(f"{len(running)} timers running. Check the open list.")
+                self.resume_button.grid_remove()
+            elif last and not last.completed and any(t is last for t in self.store.items):
+                self.session_name_var.set(f"Stopped     {last.description}")
+                self.resume_button.grid()
+            else:
+                self.last_stopped = None
+                self.session_name_var.set("No timer running")
+                self.resume_button.grid_remove()
+        self.session_tip.set_text(self.session_name_var.get())
+        self.idle_status_var.set("     ·     ".join(parts))
 
     def _current_idle_seconds(self) -> int | None:
         system_idle_seconds = get_system_idle_seconds()
@@ -3907,14 +4231,16 @@ class TodoTimerApp:
     ) -> None:
         self.check_in_dialog_open = True
         try:
-            dialog = RunningTaskCheckInDialog(
-                self.root,
-                item,
-                elapsed_seconds,
-                shortcut_label("reallocate_time"),
-            )
+            dialog = RunningTaskCheckInDialog(self.root, item, elapsed_seconds)
             self.root.wait_window(dialog)
-            self.status_var.set("Continuing timer.")
+            if self.running_task() is not item:
+                return
+            if dialog.result == "stop":
+                self.stop_running_timer()
+            elif dialog.result == "move":
+                self.reallocate_time_selected()
+            else:
+                self.status_var.set("Continuing timer.")
         finally:
             self.check_in_dialog_open = False
 
@@ -4119,7 +4445,8 @@ class TodoTimerApp:
             sort_by_time = (
                 self.sort_mode == "worked" or self.column_sort_column in {"spent", "today"}
             )
-            if new_day or (running and sort_by_time):
+            rebuild = new_day or (bool(running) and sort_by_time)
+            if rebuild:
                 self.refresh_tree()
             elif running:
                 now = datetime.now()
@@ -4132,7 +4459,8 @@ class TodoTimerApp:
                             item.id, "today", format_duration(today) if today else ""
                         )
             self.update_connection_status()
-            self._update_idle_status()
+            if not rebuild:
+                self._update_idle_status()
         except (OSError, ValueError) as exc:
             self.status_var.set(f"Could not update the task list. {exc}")
         finally:
