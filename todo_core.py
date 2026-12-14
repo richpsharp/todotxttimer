@@ -200,6 +200,7 @@ class AppConfig:
     column_sort_column: str = ""
     column_sort_direction: str = ""
     show_completed: bool = True
+    christmas_accents: str = "december"
     idle_timeout_minutes: int = 10
     check_in_interval_minutes: int = 0
     worked_today_date: str = ""

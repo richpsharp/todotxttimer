@@ -1,13 +1,13 @@
 """Exercise the real Tk widgets with temporary files and no startup timers."""
 from contextlib import ExitStack
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from runpy import run_path
 from tempfile import TemporaryDirectory
 import tkinter as tk
 from tkinter import font as tkfont
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from todo_core import format_timestamp
 
@@ -26,6 +26,8 @@ class DesktopTest(unittest.TestCase):
             raise
         root.withdraw()
         resources.callback(root.destroy)
+        # Drain pending theme changes before the next test processes window events.
+        resources.callback(root.update_idletasks)
         self.folder = Path(resources.enter_context(TemporaryDirectory()))
         resources.enter_context(patch("todo_core.ConfigStore._default_path",
                                       return_value=self.folder / "config.json"))
@@ -131,6 +133,62 @@ class DesktopTest(unittest.TestCase):
         self.assertTrue(app.shortcut_frame.grid_info())
         view.invoke("Show shortcuts")
         self.assertFalse(app.shortcut_frame.grid_info())
+
+    def test_christmas_accents_follow_the_visible_clock_and_view_menu(self):
+        app = self.app
+        menu = app.root.nametowidget(str(app.root.cget("menu")))
+        view = app.root.nametowidget(str(menu.entrycget("View", "menu")))
+        app.project_filter_var.set("+admin")
+        app.focus_results()
+        started = app.running_task().timer_started_at
+        calendar = Mock(wraps=date)
+        with patch.dict(App.__init__.__globals__, date=calendar):
+            calendar.today.return_value = date(2026, 12, 14)
+            app._update_idle_status()
+            self.assertTrue(app.snowflakes.place_info())
+            self.assertTrue(app.santa_hat.place_info())
+            view.invoke("Christmas accents")
+            self.assertFalse(app.snowflakes.place_info())
+            self.assertFalse(app.santa_hat.place_info())
+            self.assertEqual(app.config_store.load().christmas_accents, "never")
+            view.invoke("Christmas accents")
+            self.assertTrue(app.santa_hat.place_info())
+            self.assertEqual(app.project_filter_var.get(), "+admin")
+            self.assertEqual(app.tree.selection(), ("expenses",))
+            self.assertEqual(app.running_task().timer_started_at, started)
+            app.stop_running_timer()
+            self.assertFalse(app.santa_hat.place_info())
+            self.assertTrue(app.snowflakes.place_info())
+            app.resume_last_timer()
+            self.assertTrue(app.santa_hat.place_info())
+            calendar.today.return_value = date(2027, 1, 1)
+            app._update_idle_status()
+            self.assertFalse(app.snowflakes.place_info())
+            self.assertFalse(app.santa_hat.place_info())
+            view.invoke("Christmas accents")
+            self.assertTrue(app.santa_hat.place_info())
+            self.assertEqual(app.config_store.load().christmas_accents, "always")
+            view.invoke("Christmas accents")
+            self.assertEqual(app.config_store.load().christmas_accents, "december")
+
+    def test_snowdrift_never_covers_rows_on_startup_or_after_filtering(self):
+        app = self.app
+        app.config.christmas_accents = "always"
+        for index in range(30):
+            app.store.add_from_text(f"Another task {index}")
+        app.refresh_tree()
+        app.root.attributes("-alpha", 0)
+        app.root.geometry("920x560")
+        app.root.deiconify()
+        app.root.update()
+        self.assertTrue(app.tree.winfo_ismapped())
+        self.assertFalse(app.snowdrift.winfo_ismapped())
+        app.project_filter_var.set("+admin")
+        app.root.update_idletasks()
+        self.assertTrue(app.snowdrift.winfo_ismapped())
+        app.project_filter_var.set("")
+        app.root.update_idletasks()
+        self.assertFalse(app.snowdrift.winfo_ismapped())
 
     def test_saved_column_widths_fit_the_timer_font(self):
         app = self.app
