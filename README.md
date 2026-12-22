@@ -70,6 +70,10 @@ python -m unittest discover -v
 
 Tests use temporary files and require no API key. The widget tests in `tests/test_desktop.py` use hidden Tk windows and skip when no display is available. The other tests run without a desktop session.
 
+## Proposed design
+
+The [SQLite and collaboration design](docs/architecture.md) describes a possible upgrade, not current app behavior. See the [desktop and laptop migration](docs/migration.md) and [implementation order](docs/implementation-roadmap.md) for how existing text files would be handled.
+
 ## License
 
 [Apache License 2.0](LICENSE).
