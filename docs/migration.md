@@ -28,6 +28,47 @@ leave divergent copies. Keep the originals and review recovery copies
 before combining work. The conversion and connection flows below are
 planned, not enabled.
 
+## Local upgrade rehearsal (step 4)
+
+The [standalone commands](../README.md#rehearse-an-upgrade) prepare a new
+local version 2 library. They do **not** change desktop storage, write a
+marker, update config.json, contact a server, or upgrade a database in
+place. Use private, disposable inputs. Close writers and make sure the
+text files are up to date first. A final fingerprint check cannot lock
+Dropbox against a change made immediately afterward.
+
+The journal is a directory beside the requested destination, for example
+`library.sqlite3.upgrade/`. Each completed step leaves a separate record:
+
+| Last completed step | Evidence | After an interruption |
+| --- | --- | --- |
+| Snapshot | `manifest.json` and timestamped, byte-for-byte input copies | Repeat `stage` with the same source paths, time and settings. |
+| Verified import | `ready/verified.json` and `ready/library.sqlite3` | Run `promote`. Do not edit or use the staged copy as a live database. |
+| Database published | Database at the requested path with a matching import ID | Repeat `promote`. It checks the existing database and finishes the receipt without re-importing or replaying timers. |
+| Promotion recorded | `promoted.json` | Never rebuild a missing database from old text. Restore a backup into a new path. |
+
+The snapshot records absence of an archive separately from an empty
+archive. The Python API `stage_upgrade(..., config=settings)` accepts the
+matching `AppConfig` explicitly. Only the daily timer maps, their date and
+the last close time enter the private journal. The CLI uses empty settings;
+use the Python API to rehearse stop-at-close or supply a named time zone.
+Do not upload the journal: it includes local paths and private work data.
+
+The attempt ID and source positions keep generated task IDs stable on
+retry, even for identical descriptions. Stage checks imported fields,
+counts, time balances and pending recovery. Promotion rechecks the original
+files, migration markers, snapshot and verified database before publishing
+without overwriting. If the inputs changed, leave the attempt intact,
+review the differences and choose a fresh destination for a new rehearsal.
+Incomplete temporary directories are not checkpoints.
+
+Backups and restores use SQLite's backup API, including committed WAL
+changes. The tool checks schema, integrity and foreign keys before and
+after copying. Restore preserves historical attribution and pending timer
+decisions but assigns a new device ID to the version 2 copy. It does not
+merge work recorded after the backup. Keep the newer database. Automatic
+backup scheduling, desktop activation and sync are not part of this tool.
+
 ## Planned upgrade
 
 **Updating the program is not consent to move data or upload it.** The

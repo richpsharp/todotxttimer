@@ -167,6 +167,32 @@ If the input already has an `active:` timer, inspect
 `timers.pending_recovery()` and [resolve the decision](docs/database-schema.md#timer-recovery)
 before starting another timer or exporting.
 
+## Rehearse an upgrade
+
+[Step 4](docs/migration.md#local-upgrade-rehearsal-step-4) adds standalone
+staging, promotion, backup and restore. Use disposable copies in a private
+local directory outside Dropbox and the checkout. **These commands do not
+switch the desktop app to SQLite.** With the example `trial.txt` above,
+use a different, unused database name:
+
+```sh
+python todo_upgrade.py stage trial.txt local/library.sqlite3 --as-of 2026-05-02T10:00:00-07:00
+python todo_upgrade.py promote local/library.sqlite3
+python todo_upgrade.py backup local/library.sqlite3 --output-dir copies
+```
+
+Add `--archive done.txt` to `stage` for an archive. Use the correct source
+time and offset for your test. The CLI does not read config.json. To restore,
+substitute the backup filename printed above and choose a **new** path:
+
+```sh
+python todo_upgrade.py restore copies/library_backup_YYYY_MM_DD_HH_MM_SS.sqlite3 local/recovered.sqlite3
+```
+
+The journal and backups contain private task text. Keep them with the test
+data. If interrupted, repeat the last command with the same inputs; if the
+destination library already appeared, repeat `promote`, not `stage`.
+
 ## Test
 
 ```sh

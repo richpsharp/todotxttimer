@@ -147,6 +147,11 @@ work. Correcting history must leave an audit trail and no negative totals.
 
 ## Backup and restore
 
+[Step 4](migration.md#local-upgrade-rehearsal-step-4) provides manual
+backup and restore for versions 1 and 2. A library created by staging also
+stores its local attempt ID in `local_import`. This identifies a retry, not
+an account or permission to sync.
+
 Take timestamped, consistent snapshots using the
 [SQLite backup API](https://docs.python.org/3/library/sqlite3.html#sqlite3.Connection.backup)
 before upgrades and periodically. Verify a snapshot before rotating older
