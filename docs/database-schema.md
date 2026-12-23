@@ -2,6 +2,27 @@
 
 [Design overview](architecture.md) | [Import procedure](migration.md)
 
+## Version 1: standalone interchange
+
+The [command-line tool](../README.md#try-sqlite-import-and-export) creates
+one database per import. [The schema](../todo_sqlite.py) uses
+`PRAGMA user_version = 1`; export opens it read-only and rejects other
+versions. This is a snapshot for testing, not a live desktop library.
+
+- `tasks.id` is an internal UUID. `tid` is the unique text ID across both
+  files, assigned once on import when absent. `archived` and `line_number`
+  locate a row independently of its completion state or description.
+- `description` preserves inline tags, notes and links. `task_tags` indexes
+  each distinct tag per task. It does not assign sharing permissions.
+- `opening_seconds` holds only the banked time. `active_since` and
+  `last_worked_at` preserve legacy local timestamps without guessing a time
+  zone. No elapsed time or daily totals are inferred during the round trip.
+
+The sections below describe the target model. Session accounting, recovery,
+app integration and sync are later [roadmap steps](implementation-roadmap.md).
+
+## Target storage
+
 This is a logical model, not a frozen SQL schema. Use one live
 `todotimer.sqlite3` per library and device under local application data,
 outside Dropbox and the Git checkout. Prefer a non-roaming location such as
