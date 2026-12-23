@@ -1,7 +1,7 @@
 """Exercise the standalone text/SQLite round trip with disposable files."""
 
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from todo_core import TodoFormatError, TodoStore
 from todo_sqlite import SCHEMA_VERSION, export_files, import_files
+from todo_sessions import SESSION_VERSION, SessionStore
 
 
 class SQLiteTest(unittest.TestCase):
@@ -19,6 +20,7 @@ class SQLiteTest(unittest.TestCase):
         folder = TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.folder = Path(folder.name)
+        self.todo_script = Path(__file__).resolve().parents[1] / "todo_sqlite.py"
         self.todo = self.folder / "work.txt"
         self.archive = self.folder / "done.txt"
         self.database = self.folder / "list #1.sqlite3"
@@ -130,7 +132,7 @@ class SQLiteTest(unittest.TestCase):
             export_files(self.database, self.output)
         self.assertFalse(self.database.exists())
         with closing(sqlite3.connect(self.database)) as database:
-            database.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
+            database.execute(f"PRAGMA user_version = {SESSION_VERSION + 1}")
         with self.assertRaisesRegex(TodoFormatError, "Unsupported schema version"):
             export_files(self.database, self.output)
         self.assertFalse(self.output.exists())
@@ -147,8 +149,7 @@ class SQLiteTest(unittest.TestCase):
         self.assertFalse((self.folder / "todo_2026_05_01_12_34_56.txt").exists())
 
     def test_cli_round_trip_and_reimport(self):
-        script = Path(__file__).resolve().parents[1] / "todo_sqlite.py"
-        command = [sys.executable, "-B", str(script)]
+        command = [sys.executable, "-B", str(self.todo_script)]
         subprocess.run(
             [*command, "import", self.todo.name, "--archive", self.archive.name],
             cwd=self.folder, check=True, capture_output=True,
@@ -164,3 +165,23 @@ class SQLiteTest(unittest.TestCase):
         todo_again, archive_again = export_files(self.database, self.folder / "again")
         self.assertEqual(exported_todo.read_bytes(), todo_again.read_bytes())
         self.assertEqual(exported_archive.read_bytes(), archive_again.read_bytes())
+
+    def test_cli_session_import_and_recovery_export(self):
+        command = [sys.executable, "-B", str(self.todo_script)]
+        subprocess.run(
+            [*command, "import", self.todo.name, "--database", self.database.name,
+             "--as-of", "2026-05-03T10:15:00+00:00"],
+            cwd=self.folder, check=True, capture_output=True,
+        )
+        store = SessionStore(self.database)
+        pending = store.pending_recovery()
+        self.assertEqual((pending.tid, pending.kind), ("report", "import"))
+        store.resolve(pending.id, "stop_at_import", datetime(2026, 5, 3, 11, tzinfo=timezone.utc))
+        subprocess.run(
+            [*command, "export", self.database.name, "--output-dir", "export"],
+            cwd=self.folder, check=True, capture_output=True,
+        )
+        exported, = self.output.glob("todo_*.txt")
+        report = TodoStore().load(exported)[0]
+        self.assertEqual(report.time_spent_seconds, 432903 + 900)
+        self.assertIsNone(report.timer_started_at)

@@ -10,6 +10,7 @@ import sqlite3
 import uuid
 
 from todo_core import (
+    AppConfig,
     TodoFormatError,
     TodoItem,
     TodoStore,
@@ -17,6 +18,7 @@ from todo_core import (
     parse_timestamp,
     serialize_todo_line,
 )
+from todo_sessions import SESSION_SCHEMA, SESSION_VERSION, import_time_state, recorded_time
 
 
 SCHEMA_VERSION = 1
@@ -55,7 +57,8 @@ CREATE INDEX tasks_by_tag ON task_tags (tag, task_id);
 
 
 def import_files(
-    todo_path: Path, database_path: Path, archive_path: Path | None = None
+    todo_path: Path, database_path: Path, archive_path: Path | None = None, *,
+    as_of: datetime | None = None, config: AppConfig | None = None,
 ) -> tuple[int, int]:
     """Import one snapshot into a new database without changing the text files.
 
@@ -63,6 +66,10 @@ def import_files(
         todo_path: UTF-8 task list, including any completed but unarchived rows.
         database_path: New SQLite file. An existing file is never replaced.
         archive_path: Optional UTF-8 archive; membership is independent of completion.
+        as_of: Opt into session accounting at this aware source-local instant.
+            Omit for a plain version 1 snapshot without time zone assumptions.
+        config: Optional matching settings snapshot for daily time and close recovery.
+            Never read from disk here. Requires as_of.
 
     Returns:
         Counts of (todo rows, archive rows), excluding blank lines.
@@ -72,6 +79,8 @@ def import_files(
             snapshot cannot represent a single unambiguous running timer.
         FileExistsError: The database path already exists.
     """
+    if config is not None and as_of is None:
+        raise ValueError("Supply a timezone-aware import time to import timer settings.")
     if archive_path is not None and todo_path.samefile(archive_path):
         raise TodoFormatError("The task list and archive must be different files.")
     todo = TodoStore().load(todo_path)
@@ -105,7 +114,8 @@ def import_files(
         database_path.touch(mode=0o600, exist_ok=False)
         rollback.callback(database_path.unlink)
         with closing(sqlite3.connect(database_path)) as database, database:
-            database.executescript(SCHEMA)
+            database.row_factory = sqlite3.Row
+            database.executescript(SCHEMA + (SESSION_SCHEMA if as_of is not None else ""))
             for _, items, archived in sources:
                 for item in items:
                     task_id = uuid.uuid4().hex
@@ -128,6 +138,8 @@ def import_files(
                         "INSERT INTO task_tags (task_id, tag) VALUES (?, ?)",
                         ((task_id, tag) for tag in set(item.projects)),
                     )
+            if as_of is not None:
+                import_time_state(database, as_of, config or AppConfig())
         rollback.pop_all()
     return len(todo), len(archive)
 
@@ -152,18 +164,32 @@ def export_files(database_path: Path, output_dir: Path) -> tuple[Path, Path]:
     uri = database_path.resolve().as_uri() + "?mode=ro"
     with ExitStack() as rollback, closing(sqlite3.connect(uri, uri=True)) as database:
         database.row_factory = sqlite3.Row
-        version = database.execute("PRAGMA user_version").fetchone()[0]
-        if version != SCHEMA_VERSION:
-            raise TodoFormatError(f"Unsupported schema version {version}; expected {SCHEMA_VERSION}.")
-        output_dir.mkdir(parents=True, exist_ok=True)
         database.execute("BEGIN")
+        version = database.execute("PRAGMA user_version").fetchone()[0]
+        if version == SCHEMA_VERSION:
+            query = "SELECT * FROM tasks WHERE archived = ? ORDER BY line_number"
+        elif version == SESSION_VERSION:
+            if database.execute("SELECT 1 FROM timer_recoveries WHERE choice IS NULL").fetchone():
+                raise TodoFormatError("Resolve the pending timer recovery before exporting.")
+            query = """SELECT t.*, b.banked_seconds, b.started_at, b.start_offset
+                       FROM tasks t JOIN task_balances b ON t.id=b.task_id
+                       WHERE t.archived = ? ORDER BY t.line_number"""
+        else:
+            raise TodoFormatError(f"Unsupported schema version {version}.")
+        output_dir.mkdir(parents=True, exist_ok=True)
         for path, archived in ((todo_path, False), (archive_path, True)):
-            rows = database.execute(
-                "SELECT * FROM tasks WHERE archived = ? ORDER BY line_number", (archived,)
-            )
+            rows = database.execute(query, (archived,))
             with path.open("x", encoding="utf-8", newline="\n") as output:
                 rollback.callback(path.unlink)
                 for row in rows:
+                    if version == SESSION_VERSION:
+                        seconds = row["banked_seconds"]
+                        active = None
+                        if row["started_at"] is not None:
+                            active = recorded_time(row["started_at"], row["start_offset"])
+                    else:
+                        seconds = row["opening_seconds"]
+                        active = parse_timestamp(row["active_since"])
                     item = TodoItem(
                         description=row["description"],
                         task_id=row["tid"],
@@ -171,9 +197,9 @@ def export_files(database_path: Path, output_dir: Path) -> tuple[Path, Path]:
                         creation_date=row["creation_date"],
                         completion_date=row["completion_date"],
                         completed=bool(row["completed"]),
-                        time_spent_seconds=row["opening_seconds"],
+                        time_spent_seconds=seconds,
                         last_worked_at=parse_timestamp(row["last_worked_at"]),
-                        timer_started_at=parse_timestamp(row["active_since"]),
+                        timer_started_at=active,
                     )
                     output.write(serialize_todo_line(item) + "\n")
         rollback.pop_all()
@@ -188,6 +214,8 @@ def main() -> None:
     importer.add_argument("todo", type=Path)
     importer.add_argument("--archive", type=Path)
     importer.add_argument("--database", type=Path, help="New file (default: timestamped)")
+    importer.add_argument("--as-of", type=datetime.fromisoformat,
+                          help="Enable session accounting at an ISO timestamp with UTC offset")
     exporter = commands.add_parser("export", help="Export two new timestamped text files")
     exporter.add_argument("database", type=Path)
     exporter.add_argument("--output-dir", type=Path, default=Path.cwd())
@@ -195,7 +223,7 @@ def main() -> None:
     try:
         if args.command == "import":
             database = args.database or Path(f"todotimer_{datetime.now():%Y_%m_%d_%H_%M_%S}.sqlite3")
-            todo, archive = import_files(args.todo, database, args.archive)
+            todo, archive = import_files(args.todo, database, args.archive, as_of=args.as_of)
             print(f"Imported {todo} task list rows and {archive} archive rows into {database}")
         else:
             todo_path, archive_path = export_files(args.database, args.output_dir)
