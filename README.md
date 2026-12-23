@@ -80,6 +80,33 @@ in the checkout before reopening it.
 
 Use the `OPENAI_API_KEY` environment variable or **Tools → OpenAI key**. A saved key takes precedence and is stored in plain text in `config.json`. Save an empty value to clear it. Reports are optional.
 
+## Try SQLite import and export
+
+This standalone tool implements [roadmap step 1](docs/implementation-roadmap.md).
+The desktop app still uses text files. The tool does not read your configuration,
+write migration markers, start timers or contact a server.
+
+From the checkout, point the commands at copies of your files in a private
+test folder. The database must have a new filename.
+
+```sh
+python todo_sqlite.py import ../trial/todo.txt --archive ../trial/archive.txt --database ../trial/trial.sqlite3
+python todo_sqlite.py export ../trial/trial.sqlite3 --output-dir ../trial/export
+```
+
+Omit `--archive` for a list without an archive. Omit `--database` to create
+`todotimer_YYYY_MM_DD_HH_MM_SS.sqlite3` in the current directory. Export
+creates `todo_YYYY_MM_DD_HH_MM_SS.txt` and `archive_YYYY_MM_DD_HH_MM_SS.txt`
+in the selected directory (default: current directory). Existing files are
+never replaced. Keep these files private: they include task text and notes.
+
+Compare task order and recorded time, not raw bytes. The tool uses the
+desktop text format, including whitespace and duration normalization. It
+adds stable IDs to exported rows that didn't have one. Completed tasks stay
+in their original list. A running start is preserved without increasing
+`spent:`. Resolve duplicate IDs or multiple, completed or archived running
+timers in the input copies before retrying.
+
 ## Test
 
 ```sh
