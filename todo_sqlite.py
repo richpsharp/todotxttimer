@@ -59,6 +59,7 @@ CREATE INDEX tasks_by_tag ON task_tags (tag, task_id);
 def import_files(
     todo_path: Path, database_path: Path, archive_path: Path | None = None, *,
     as_of: datetime | None = None, config: AppConfig | None = None,
+    import_id: uuid.UUID | None = None,
 ) -> tuple[int, int]:
     """Import one snapshot into a new database without changing the text files.
 
@@ -70,6 +71,8 @@ def import_files(
             Omit for a plain version 1 snapshot without time zone assumptions.
         config: Optional matching settings snapshot for daily time and close recovery.
             Never read from disk here. Requires as_of.
+        import_id: Journal attempt ID. Reuse only for identical input snapshots
+            to retain row identities if staging is interrupted before commit.
 
     Returns:
         Counts of (todo rows, archive rows), excluding blank lines.
@@ -93,6 +96,8 @@ def import_files(
             location = f"{path} line {item.line_index + 1}"
             if item.time_spent_seconds > SQLITE_MAX_INTEGER:
                 raise TodoFormatError(f"{location}: Recorded seconds exceed the SQLite limit.")
+            if import_id is not None and item.task_id is None:
+                item.id = uuid.uuid5(import_id, f"tid:{archived}:{item.line_index}").hex
             tid = item.set_todo_tid_if_missing()
             if tid in locations:
                 raise TodoFormatError(
@@ -118,7 +123,8 @@ def import_files(
             database.executescript(SCHEMA + (SESSION_SCHEMA if as_of is not None else ""))
             for _, items, archived in sources:
                 for item in items:
-                    task_id = uuid.uuid4().hex
+                    task_id = (uuid.uuid5(import_id, f"task:{item.task_id}") if import_id
+                               else uuid.uuid4()).hex
                     database.execute(
                         """INSERT INTO tasks (
                             id, tid, archived, line_number, description, priority,
