@@ -6,8 +6,8 @@
 
 The [command-line tool](../README.md#try-sqlite-import-and-export) creates
 one database per import. [The schema](../todo_sqlite.py) uses
-`PRAGMA user_version = 1`; export opens it read-only and rejects other
-versions. This is a snapshot for testing, not a live desktop library.
+`PRAGMA user_version = 1` by default. Read-only export understands versions
+1 and 2. Neither is a live desktop library.
 
 - `tasks.id` is an internal UUID. `tid` is the unique text ID across both
   files, assigned once on import when absent. `archived` and `line_number`
@@ -18,8 +18,59 @@ versions. This is a snapshot for testing, not a live desktop library.
   `last_worked_at` preserve legacy local timestamps without guessing a time
   zone. No elapsed time or daily totals are inferred during the round trip.
 
-The sections below describe the target model. Session accounting, recovery,
-app integration and sync are later [roadmap steps](implementation-roadmap.md).
+## Version 2: local sessions
+
+The [standalone example](../README.md#try-sqlite-timers) uses a new
+database, not an in-place upgrade. Pass an aware `as_of` to `import_files`
+and, optionally, an `AppConfig` snapshot for the matching list. The importer
+doesn't open config.json or store credentials. Use the source time zone:
+a fixed offset applies to every legacy timestamp; a named zone can detect
+ambiguous or nonexistent times and reject the import for review.
+
+- `local_identity` identifies this local worker and device. There is no
+  account, sync queue or network request. `work_sessions` stores UTC seconds
+  and original offsets, with at most one open session per worker.
+- `opening_days` attributes part of the opening balance to the import day,
+  without adding time. Ignore caches for other days and unrelated tasks.
+  Match each settings map by `tid:` first, then by unique legacy key.
+  Subtract any prefix of `active:` already counted in the saved day total
+  at close or at the saved segment start. Reject inconsistent amounts.
+- `SessionStore.totals(now)` returns a mapping from text IDs to lifetime
+  and local-day seconds. Use the current instant, not a historical date.
+  The day starts at local midnight; interval length uses UTC seconds.
+- `start(tid, at, transfer_seconds=n)` splits the current interval at
+  `at - n seconds`. The old stop and new start share one operation ID.
+  Omit the transfer to switch at the current time. `stop(at)` banks work.
+- `adjust(tid, seconds, reason, at)` records a signed correction. Subtract
+  from today's amount first, then earlier time. A correction cannot make
+  lifetime negative. If it consumes running time, only the unconsumed
+  interval remains available to transfer. Historical editing is step 17.
+- Export uses the opening balance plus closed sessions and corrections for
+  `spent:`, and only the open start for `active:`. Text cannot preserve
+  offsets, exact history, or an unresolved timer decision.
+
+### Timer recovery
+
+`pause(at)` saves a close decision. For an idle timeout pass
+`last_activity=...` too. An imported open timer already has a pending
+decision. Read `event = timers.pending_recovery()` after reopening; it is
+`None` when no decision is needed. Otherwise call
+`timers.resolve(event.id, choice, now)` using the time of the answer.
+
+| event.kind | Allowed choices |
+| --- | --- |
+| `close` | `stop_at_close` or `continue` |
+| `import` (no saved close) | `stop_at_import` or `continue` |
+| `idle` | `discard_idle`, `discard_idle_restart`, or `keep_time` |
+
+Totals pause at the proposed stop until the decision is made. Continuing
+keeps the whole interval. Discarding stops at last activity; restarting
+opens a new session at the answer. Resolution checks the session revision
+and commits once. A retry of the same choice returns false. Conflicting
+choices are rejected. Resolve first before exporting or changing timers.
+
+The following sections describe the target model, including future
+[roadmap steps](implementation-roadmap.md) for desktop storage and sync.
 
 ## Target storage
 

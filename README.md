@@ -124,6 +124,49 @@ in their original list. A running start is preserved without increasing
 `spent:`. Resolve duplicate IDs or multiple, completed or archived running
 timers in the input copies before retrying.
 
+## Try SQLite timers
+
+[Step 3](docs/database-schema.md#version-2-local-sessions) adds an opt-in
+Python API for testing timers **outside the desktop app**. The ordinary
+import above still creates a version 1 snapshot. Adding
+`--as-of 2026-05-02T10:00:00-07:00` opts into version 2 and interprets all
+legacy timer timestamps using that fixed offset. Use the Python API with a
+named time zone for intervals that span an offset change. Neither command
+reads your settings or changes an existing database.
+
+To try a transfer, create a disposable `trial.txt` with these two lines:
+
+```text
+Write report tid:report spent:20:15:00
+Meeting tid:meeting
+```
+
+From the checkout, run this in Python with a fresh database filename:
+
+```python
+from datetime import datetime, timedelta
+from pathlib import Path
+from todo_core import AppConfig
+from todo_sessions import SessionStore
+from todo_sqlite import import_files
+
+start = datetime.fromisoformat("2026-05-02T10:00:00-07:00")
+database = Path("trial.sqlite3")
+settings = AppConfig(worked_today_date="2026-05-02", worked_today_seconds={"tid:report": 1800})
+import_files(Path("trial.txt"), database, as_of=start, config=settings)
+timers = SessionStore(database)
+timers.start("report", start)
+now = start + timedelta(minutes=45)
+print(timers.totals(now)["report"])  # 75,600 seconds total; 4,500 today
+timers.start("meeting", now, transfer_seconds=900)
+timers.stop(now)
+print(timers.totals(now))  # Report: 20:45 total, 1:00 today. Meeting: 0:15.
+```
+
+If the input already has an `active:` timer, inspect
+`timers.pending_recovery()` and [resolve the decision](docs/database-schema.md#timer-recovery)
+before starting another timer or exporting.
+
 ## Test
 
 ```sh
