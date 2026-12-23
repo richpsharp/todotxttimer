@@ -15,9 +15,33 @@ import uuid
 from todo_core import (
     TodoFormatError, TodoItem, TodoStore, _atomic_write, format_timestamp, parse_timestamp,
 )
-from todo_sessions import DESKTOP_VERSION, SESSION_SCHEMA, SESSION_VERSION, SessionStore
+from todo_sessions import (
+    DESKTOP_VERSION, DESKTOP_VERSIONS, SESSION_SCHEMA, SESSION_VERSION, SessionStore,
+)
 from todo_sqlite import SCHEMA
 from todo_upgrade import _check_sidecars, _publish, _verify_sources, copy_database, verify_database
+
+
+def _link_private_tag(db: sqlite3.Connection, task_id: str, label: str) -> None:
+    """Link a task to a private tag in this library only.
+
+    Args:
+        db: Desktop database in the task's write or migration transaction.
+        task_id: Internal task UUID, not the text tid.
+        label: Original project token including the leading plus sign.
+    """
+    key = label.casefold()
+    db.execute(
+        """INSERT INTO tags (id, name, name_key, scope)
+           VALUES (?, ?, ?, 'private') ON CONFLICT(scope, name_key) DO NOTHING""",
+        (uuid.uuid4().hex, label, key),
+    )
+    db.execute(
+        """INSERT INTO task_tags (task_id, tag_id)
+           SELECT ?, id FROM tags WHERE scope='private' AND name_key=?
+           ON CONFLICT(task_id, tag_id) DO NOTHING""",
+        (task_id, key),
+    )
 
 
 def open_library(path: Path, *, create: bool = False, expected_id: str = "") -> SQLiteStore:
@@ -25,7 +49,7 @@ def open_library(path: Path, *, create: bool = False, expected_id: str = "") -> 
 
     Args:
         path: Local database path. Never implicitly create a missing library.
-        create: Require a new path and initialize an empty version 3 database.
+        create: Require a new path and initialize an empty desktop database.
         expected_id: Previously selected identity, checked on startup and reload.
 
     Returns:
@@ -46,37 +70,72 @@ def open_library(path: Path, *, create: bool = False, expected_id: str = "") -> 
         if not path.is_file():
             raise FileNotFoundError(f"Library not found: {path}")
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            db.execute("BEGIN")
             version = verify_database(db)
-            if version == DESKTOP_VERSION:
+            if version in DESKTOP_VERSIONS:
                 identity, revision = db.execute("SELECT id, revision FROM desktop_library").fetchone()
                 if expected_id and expected_id != identity:
                     raise TodoFormatError("A different library is now at this path.")
             elif version != SESSION_VERSION or expected_id:
                 raise TodoFormatError("Open a desktop library or a version 2 session database.")
-        if version == SESSION_VERSION:
+        if version != DESKTOP_VERSION:
             stamp = datetime.now().strftime("%Y_%m_%d_%H_%M_%S")
-            copy_database(path, path.with_name(f"{path.stem}_before_desktop_{stamp}.sqlite3"))
+            copy_database(
+                path, path.with_name(f"{path.stem}_before_desktop_v{DESKTOP_VERSION}_{stamp}.sqlite3"),
+                expected_library=(identity, revision) if version in DESKTOP_VERSIONS else None,
+            )
 
     if version != DESKTOP_VERSION:
         with TemporaryDirectory(dir=path.parent) as folder:
             target = Path(folder) / "new.sqlite3" if create else path
             if create:
                 target.touch(mode=0o600, exist_ok=False)
-            identity, revision = uuid.uuid4().hex, 0
             with closing(sqlite3.connect(target.as_uri() + "?mode=rw", uri=True)) as db, db:
+                db.execute("PRAGMA foreign_keys = ON")
                 if create:
                     db.executescript(SCHEMA + SESSION_SCHEMA)
                     db.execute("INSERT INTO local_identity VALUES (?, ?)",
                                (uuid.uuid4().hex, uuid.uuid4().hex))
                 else:
                     db.execute("BEGIN IMMEDIATE")
-                    if verify_database(db) != SESSION_VERSION:
+                    if verify_database(db) != version:
                         raise TodoFormatError("Library changed during upgrade. Reopen it.")
-                db.execute("ALTER TABLE tasks ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0 "
-                           "CHECK (deleted IN (0,1))")
-                db.execute("CREATE TABLE desktop_library (id TEXT PRIMARY KEY NOT NULL, "
-                           "revision INTEGER NOT NULL)")
-                db.execute("INSERT INTO desktop_library VALUES (?, ?)", (identity, revision))
+                if create or version == SESSION_VERSION:
+                    identity, revision = uuid.uuid4().hex, 0
+                    db.execute("ALTER TABLE tasks ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0 "
+                               "CHECK (deleted IN (0,1))")
+                    db.execute("CREATE TABLE desktop_library (id TEXT PRIMARY KEY NOT NULL, "
+                               "revision INTEGER NOT NULL)")
+                    db.execute("INSERT INTO desktop_library VALUES (?, ?)", (identity, revision))
+                else:
+                    # Keep the existing marker and make the new schema eligible for backup.
+                    changed = db.execute(
+                        "UPDATE desktop_library SET revision=revision+1 WHERE id=? AND revision=?",
+                        (identity, revision),
+                    )
+                    if not changed.rowcount:
+                        raise TodoFormatError("Library changed during upgrade. Reopen it.")
+                    revision += 1
+                db.execute("""ALTER TABLE tasks ADD COLUMN due_date TEXT CHECK (
+                    due_date IS NULL OR (due_date >= '0001-01-01' AND due_date IS date(due_date, '+0 days'))
+                )""")
+                db.execute("""CREATE TABLE tags (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    name TEXT NOT NULL,
+                    name_key TEXT NOT NULL,
+                    scope TEXT NOT NULL CHECK (scope='private'),
+                    UNIQUE (scope, name_key)
+                )""")
+                db.execute("ALTER TABLE task_tags RENAME TO legacy_task_tags")
+                db.execute("""CREATE TABLE task_tags (
+                    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                    tag_id TEXT NOT NULL REFERENCES tags(id),
+                    PRIMARY KEY (task_id, tag_id)
+                )""")
+                for task_id, label in db.execute("SELECT task_id, tag FROM legacy_task_tags"):
+                    _link_private_tag(db, task_id, label)
+                db.execute("DROP TABLE legacy_task_tags")
+                db.execute("CREATE INDEX tasks_by_tag ON task_tags (tag_id, task_id)")
                 db.execute(f"PRAGMA user_version={DESKTOP_VERSION}")
                 verify_database(db)
             if create:
@@ -116,6 +175,8 @@ def mark_converted_list(database: Path) -> None:
 
 class SQLiteStore(TodoStore):
     """Editable task view over a local database, using text IDs as tree row IDs."""
+
+    editable_fields = TodoStore.editable_fields | {"due_date"}
 
     def __init__(self, path: Path, identity: str, revision: int):
         super().__init__()
@@ -200,6 +261,7 @@ class SQLiteStore(TodoStore):
                 id=row["tid"], task_id=row["tid"], line_index=index,
                 description=row["description"], priority=row["priority"],
                 creation_date=row["creation_date"], completion_date=row["completion_date"],
+                due_date=row["due_date"],
                 completed=bool(row["completed"]), time_spent_seconds=row["banked_seconds"],
                 last_worked_at=parse_timestamp(row["last_worked_at"]),
                 timer_started_at=(datetime.fromtimestamp(row["started_at"])
@@ -298,15 +360,15 @@ class SQLiteStore(TodoStore):
                     )
                 db.execute(
                     """UPDATE tasks SET description=?, priority=?, completed=?, creation_date=?,
-                       completion_date=? WHERE tid=?""",
+                       completion_date=?, due_date=? WHERE tid=?""",
                     (item.description, item.priority, item.completed,
-                     item.creation_date, item.completion_date, tid),
+                     item.creation_date, item.completion_date, item.due_date, tid),
                 )
                 if tid not in self._saved or item.description != self._saved[tid].description:
                     task_id = db.execute("SELECT id FROM tasks WHERE tid=?", (tid,)).fetchone()[0]
                     db.execute("DELETE FROM task_tags WHERE task_id=?", (task_id,))
-                    db.executemany("INSERT INTO task_tags VALUES (?, ?)",
-                                   ((task_id, tag) for tag in set(item.projects)))
+                    for label in dict.fromkeys(item.projects):
+                        _link_private_tag(db, task_id, label)
             if start_tid:
                 self.sessions.start(start_tid, at, transfer_seconds=transfer_seconds)
 

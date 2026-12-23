@@ -18,7 +18,9 @@ import uuid
 from todo_core import (
     AppConfig, TodoFormatError, TodoStore, check_legacy_file, format_timestamp, parse_timestamp,
 )
-from todo_sessions import DESKTOP_VERSION, SESSION_VERSION, recorded_time
+from todo_sessions import (
+    DESKTOP_VERSION, DESKTOP_VERSIONS, SESSION_VERSION, SESSION_VERSIONS, recorded_time,
+)
 from todo_sqlite import SCHEMA_VERSION, import_files
 
 
@@ -56,7 +58,7 @@ def _check_sidecars(path: Path) -> None:
 def verify_database(db: sqlite3.Connection) -> int:
     """Check the library format, SQLite integrity, relationships and pending timer."""
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version not in (SCHEMA_VERSION, SESSION_VERSION, DESKTOP_VERSION):
+    if version not in (SCHEMA_VERSION, *SESSION_VERSIONS):
         raise TodoFormatError(f"Unsupported schema version {version}.")
     if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
         raise TodoFormatError("SQLite integrity check failed.")
@@ -65,9 +67,15 @@ def verify_database(db: sqlite3.Connection) -> int:
     # A version number alone does not identify a TodoTimer database.
     db.execute("""SELECT t.id, t.tid, t.archived, t.line_number, t.description, t.priority,
                          t.completed, t.creation_date, t.completion_date, t.opening_seconds,
-                         t.last_worked_at, t.active_since, tags.tag
-                  FROM tasks t LEFT JOIN task_tags tags ON tags.task_id=t.id LIMIT 0""")
+                         t.last_worked_at, t.active_since
+                  FROM tasks t LIMIT 0""")
     if version == DESKTOP_VERSION:
+        db.execute("""SELECT t.due_date, tags.name, tags.name_key, tags.scope
+                      FROM tasks t JOIN task_tags link ON link.task_id=t.id
+                      JOIN tags ON tags.id=link.tag_id LIMIT 0""")
+    else:
+        db.execute("SELECT task_id, tag FROM task_tags LIMIT 0")
+    if version in DESKTOP_VERSIONS:
         if len(db.execute("SELECT id, revision FROM desktop_library").fetchall()) != 1:
             raise TodoFormatError("Expected one desktop library identity.")
         if db.execute(
@@ -75,7 +83,7 @@ def verify_database(db: sqlite3.Connection) -> int:
                WHERE (t.deleted OR t.archived OR t.completed) AND s.ended_at IS NULL"""
         ).fetchone():
             raise TodoFormatError("An inactive task has a running timer.")
-    if version in (SESSION_VERSION, DESKTOP_VERSION):
+    if version in SESSION_VERSIONS:
         if len(db.execute("SELECT worker_id, device_id FROM local_identity").fetchall()) != 1:
             raise TodoFormatError("Expected one local library identity.")
         if db.execute(
@@ -104,8 +112,8 @@ def copy_database(
         destination: New file, never a replacement for an active database.
         restore: Give the restored installation a new device ID. Existing
             sessions retain their original device and worker IDs.
-        expected_library: For automatic backups, the (desktop library ID,
-            revision) allowed to be copied to the original list's folder.
+        expected_library: The (desktop library ID, revision) to require for
+            automatic and pre-upgrade snapshots.
 
     Returns:
         The verified destination path.
@@ -128,14 +136,14 @@ def copy_database(
             original.execute("BEGIN")
             version = verify_database(original)
             if expected_library is not None and (
-                version != DESKTOP_VERSION or original.execute(
+                version not in DESKTOP_VERSIONS or original.execute(
                     "SELECT id, revision FROM desktop_library"
                 ).fetchone() != expected_library
             ):
                 raise TodoFormatError("The local list changed. Reload before backing it up.")
             with closing(sqlite3.connect(temporary)) as copy, copy:
                 original.backup(copy)
-                if restore and version in (SESSION_VERSION, DESKTOP_VERSION):
+                if restore and version in SESSION_VERSIONS:
                     copy.execute("UPDATE local_identity SET device_id=?", (uuid.uuid4().hex,))
         with closing(sqlite3.connect(temporary.resolve().as_uri() + "?mode=ro", uri=True)) as copy:
             verify_database(copy)

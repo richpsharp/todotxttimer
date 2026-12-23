@@ -16,7 +16,9 @@ from todo_core import AppConfig, TodoFormatError, format_timestamp, parse_timest
 
 
 SESSION_VERSION = 2
-DESKTOP_VERSION = 3
+DESKTOP_VERSION = 4
+DESKTOP_VERSIONS = (3, DESKTOP_VERSION)
+SESSION_VERSIONS = (SESSION_VERSION, *DESKTOP_VERSIONS)
 SESSION_SCHEMA = f"""
 PRAGMA user_version = {SESSION_VERSION};
 
@@ -299,7 +301,7 @@ class SessionStore:
             db.execute("PRAGMA foreign_keys = ON")
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version == DESKTOP_VERSION:
+            if version in DESKTOP_VERSIONS:
                 identity, revision = db.execute("SELECT id, revision FROM desktop_library").fetchone()
                 if self.library_id and (identity, revision) != (self.library_id, self.revision):
                     raise TodoFormatError("The library changed in another window. Reload before editing.")
@@ -310,7 +312,7 @@ class SessionStore:
             self._connection = db
             try:
                 yield db
-                if version == DESKTOP_VERSION and write:
+                if version in DESKTOP_VERSIONS and write:
                     db.execute("UPDATE desktop_library SET revision=revision+1")
             finally:
                 self._connection = None

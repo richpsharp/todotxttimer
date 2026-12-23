@@ -88,7 +88,9 @@ class SQLiteDesktopTest(DesktopFixture):
         self.assertEqual(app.config.sqlite_file, str(self.database))
         self.assertFalse(list(self.folder.rglob("*.txt")))
         with app.store.sessions.transaction() as db:
-            self.assertEqual(db.execute("SELECT COUNT(*) FROM task_tags WHERE tag='+review'").fetchone()[0], 1)
+            self.assertEqual(db.execute(
+                "SELECT COUNT(*) FROM task_tags JOIN tags ON tags.id=tag_id WHERE name='+review'"
+            ).fetchone()[0], 1)
 
     def test_archive_and_reports_use_only_database_rows(self):
         app = self.app
