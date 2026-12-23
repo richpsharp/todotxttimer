@@ -163,6 +163,7 @@ class TodoItem:
     line_index: int = -1
     task_id: str | None = None
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    due_date: str | None = None
 
     def __post_init__(self) -> None:
         self.priority = normalize_priority(self.priority)
@@ -170,6 +171,7 @@ class TodoItem:
             self.task_id = validate_task_id(self.task_id)
         self.creation_date = parse_date_string(self.creation_date)
         self.completion_date = parse_date_string(self.completion_date)
+        self.due_date = parse_date_string(self.due_date)
         self.time_spent_seconds = max(0, int(self.time_spent_seconds))
         if isinstance(self.timer_started_at, str):
             self.timer_started_at = parse_timestamp(self.timer_started_at)
@@ -576,6 +578,8 @@ class ConfigStore:
 
 
 class TodoStore:
+    editable_fields = frozenset({"description", "priority", "creation_date", "completed", "completion_date"})
+
     def __init__(self) -> None:
         self.path: Path | None = None
         self.items: list[TodoItem] = []
@@ -740,11 +744,8 @@ class TodoStore:
 
     def update_item(self, item_id: str, **changes: object) -> TodoItem:
         item = self.get_by_id(item_id)
-        editable = {
-            "description", "priority", "creation_date", "completed", "completion_date"
-        }
         for key in changes:
-            if key not in editable:
+            if key not in self.editable_fields:
                 raise AttributeError(key)
         validated = replace(item, **changes)
         if "description" in changes:

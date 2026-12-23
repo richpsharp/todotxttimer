@@ -7,7 +7,7 @@
 The [command-line tool](../README.md#try-sqlite-import-and-export) creates
 one database per import. [The schema](../todo_sqlite.py) uses
 `PRAGMA user_version = 1` by default. Read-only export understands versions
-1, 2 and 3. Only version 3 is a live desktop library.
+1 through 4. The desktop app upgrades version 2 and 3 libraries to version 4.
 
 - `tasks.id` is an internal UUID. `tid` is the unique text ID across both
   files, assigned once on import when absent. `archived` and `line_number`
@@ -84,6 +84,26 @@ order without destroying the history. Deleted rows are not included in
 text exports, reports or open-list totals. Backups preserve all rows.
 Reports currently use the same date selection and lifetime-time semantics
 as text mode; historical interval reporting is a later step.
+
+## Version 4: deadlines and private tags
+
+The desktop stores `tasks.due_date` as a nullable ISO calendar date. It has
+no time or UTC offset. Completing, archiving or restoring a task keeps its
+deadline. The display compares open tasks with the computer's local date.
+
+- `tags` holds a persistent UUID, display name, case-folded name key and
+  scope. Only `private` is supported. The database is the library boundary.
+  Task descriptions retain the spelling, order and repetitions of tags.
+- `task_tags(task_id, tag_id)` links internal IDs. Each pair occurs once.
+  An unused tag keeps its ID for later reuse. Importing the same label into
+  an independent library creates a different identity.
+- The upgrade converts all prior label links, including archived and
+  soft-deleted rows, in one transaction. Version 3 retains its library ID
+  and advances its revision to trigger the next automatic backup. The
+  original text files and migration marker do not change.
+- No account, membership or publication follows from a matching label.
+  Text export keeps inline labels but cannot carry tag identities or due
+  dates. A database backup preserves both.
 
 The following sections describe the target model, including future
 [roadmap steps](implementation-roadmap.md) for sync.
@@ -164,7 +184,7 @@ work. Correcting history must leave an audit trail and no negative totals.
 ## Backup and restore
 
 [Step 4](migration.md#local-upgrade-rehearsal-step-4) provides manual
-backup and restore for versions 1 and 2. A library created by staging also
+backup and restore for versions 1 through 4. A library created by staging also
 stores its local attempt ID in `local_import`. This identifies a retry, not
 an account or permission to sync.
 

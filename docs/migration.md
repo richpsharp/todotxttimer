@@ -42,9 +42,18 @@ The desktop uses the computer's current local offset when importing old
 timestamps. For historical offset changes, use the named-zone Python
 import from step 3 before opening a version 2 library. Keep the database,
 backups and journal private. SQLite does not write task changes to the
-originals or merge edits from another computer. Opening a version 2 session
-database also takes a verified backup before upgrading it to desktop
-version 3. Version 1 interchange snapshots cannot be opened as live lists.
+originals or merge edits from another computer. Version 1 interchange
+snapshots cannot be opened as live lists.
+
+### Existing local lists (step 6)
+
+Opening a version 2 session database or a version 3 desktop list creates a
+verified, timestamped `*_before_desktop_v4_*.sqlite3` backup beside the
+local database. The app then adds [deadlines and private tag IDs](database-schema.md#version-4-deadlines-and-private-tags)
+in a transaction. It does not re-import the original text files. Existing
+tasks start without deadlines. A failed backup stops the upgrade; a failed
+schema change rolls back. Earlier app versions cannot open version 4, so
+use the pre-upgrade backup for a rollback, keeping any newer work separate.
 
 ### Automatic backups
 
@@ -134,7 +143,7 @@ Incomplete temporary directories are not checkpoints.
 Backups and restores use SQLite's backup API, including committed WAL
 changes. The tool checks schema, integrity and foreign keys before and
 after copying. Restore preserves historical attribution and pending timer
-decisions but assigns a new device ID to the version 2 copy. It does not
+decisions but assigns a new device ID to the restored session or desktop library. It does not
 merge work recorded after the backup. Keep the newer database. Automatic
 backup scheduling, desktop activation and sync are not part of this tool.
 

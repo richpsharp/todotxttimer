@@ -57,17 +57,20 @@ TREE_COLUMN_LABELS = {
     "done": "✓",
     "priority": "⚑",
     "created": "Created",
+    "due": "Due",
     "lastworked": "Last worked",
     "spent": "Total",
     "today": "Today",
     "task": "Task",
 }
 TREE_COLUMNS = tuple(TREE_COLUMN_LABELS)
+TEXT_COLUMNS = tuple(column for column in TREE_COLUMNS if column != "due")
 COLUMN_TIPS = {
     "projects": "Project tags. Use +tag in Match to filter.",
     "done": "Completed. Press X to complete or reopen a task.",
     "priority": "Priority, from A to Z.",
     "created": "Date the task was created.",
+    "due": "Due date. ! marks overdue tasks. Undated tasks sort last.",
     "lastworked": "Last date worked, or Running for an active timer.",
     "spent": "All time recorded for this task, including the current session.",
     "today": "Time recorded for this task since midnight.",
@@ -78,6 +81,7 @@ TREE_COLUMN_OPTIONS = {
     "done": (34, "center", False),
     "priority": (42, "center", False),
     "created": (104, "center", False),
+    "due": (116, "center", False),
     "lastworked": (108, "center", False),
     "spent": (104, "center", False),
     "today": (94, "center", False),
@@ -1143,7 +1147,7 @@ def get_system_idle_seconds() -> int | None:
 
 class TaskDialog(tk.Toplevel):
     def __init__(
-        self, master: tk.Misc, title: str, item: TodoItem
+        self, master: tk.Misc, title: str, item: TodoItem, *, local_list: bool = False
     ):
         super().__init__(master)
         self.title(title)
@@ -1153,6 +1157,7 @@ class TaskDialog(tk.Toplevel):
 
         self.priority_var = tk.StringVar(value=item.priority or "")
         self.created_var = tk.StringVar(value=item.creation_date or "")
+        self.due_var = tk.StringVar(value=item.due_date or "") if local_list else None
         self.completed_var = tk.BooleanVar(value=item.completed)
         self.completed_date_var = tk.StringVar(value=item.completion_date or "")
         self.time_spent_var = tk.StringVar(
@@ -1209,41 +1214,54 @@ class TaskDialog(tk.Toplevel):
             row=3, column=1, sticky="w", pady=4
         )
 
+        if local_list:
+            ttk.Label(body, text="Due").grid(row=4, column=0, sticky="w", pady=4)
+            deadline = ttk.Frame(body)
+            deadline.grid(row=4, column=1, sticky="w", pady=4)
+            ttk.Entry(deadline, textvariable=self.due_var, width=18).pack(side="left")
+            ttk.Label(deadline, text="YYYY-MM-DD", style="Small.TLabel").pack(side="left", padx=8)
+            ttk.Button(deadline, text="Today", command=lambda: self.due_var.set(
+                date.today().isoformat()
+            )).pack(side="left")
+            ttk.Button(deadline, text="Clear", command=lambda: self.due_var.set("")).pack(
+                side="left", padx=4
+            )
+
         ttk.Checkbutton(
             body,
             text="Completed",
             variable=self.completed_var,
             command=self._toggle_completion,
-        ).grid(row=4, column=1, sticky="w", pady=4)
+        ).grid(row=5, column=1, sticky="w", pady=4)
 
         ttk.Label(body, text="Completed date").grid(
-            row=5, column=0, sticky="w", padx=(0, 8), pady=4
+            row=6, column=0, sticky="w", padx=(0, 8), pady=4
         )
         self.completed_entry = ttk.Entry(
             body, textvariable=self.completed_date_var, width=18
         )
-        self.completed_entry.grid(row=5, column=1, sticky="w", pady=4)
+        self.completed_entry.grid(row=6, column=1, sticky="w", pady=4)
 
         ttk.Separator(body, orient="horizontal").grid(
-            row=6, column=0, columnspan=2, sticky="ew", pady=8
+            row=7, column=0, columnspan=2, sticky="ew", pady=8
         )
 
         ttk.Label(body, text="Tracked time").grid(
-            row=7, column=0, sticky="w", padx=(0, 8), pady=4
-        )
-        ttk.Entry(
-            body, textvariable=self.time_spent_var, width=18, state="readonly"
-        ).grid(row=7, column=1, sticky="w", pady=4)
-
-        ttk.Label(body, text="Last worked").grid(
             row=8, column=0, sticky="w", padx=(0, 8), pady=4
         )
         ttk.Entry(
-            body, textvariable=self.last_worked_var, width=22, state="readonly"
+            body, textvariable=self.time_spent_var, width=18, state="readonly"
         ).grid(row=8, column=1, sticky="w", pady=4)
 
+        ttk.Label(body, text="Last worked").grid(
+            row=9, column=0, sticky="w", padx=(0, 8), pady=4
+        )
+        ttk.Entry(
+            body, textvariable=self.last_worked_var, width=22, state="readonly"
+        ).grid(row=9, column=1, sticky="w", pady=4)
+
         button_row = ttk.Frame(body)
-        button_row.grid(row=9, column=0, columnspan=2, sticky="e", pady=(12, 0))
+        button_row.grid(row=10, column=0, columnspan=2, sticky="e", pady=(12, 0))
         ttk.Button(
             button_row,
             text="Cancel",
@@ -1282,6 +1300,7 @@ class TaskDialog(tk.Toplevel):
             )
             return
         created = self.created_var.get().strip()
+        due = self.due_var.get().strip() if self.due_var is not None else ""
         completed = self.completed_var.get()
         completed_date = self.completed_date_var.get().strip()
 
@@ -1289,6 +1308,9 @@ class TaskDialog(tk.Toplevel):
             messagebox.showerror(
                 APP_TITLE, "Created date must be YYYY-MM-DD.", parent=self
             )
+            return
+        if due and not is_date_string(due):
+            messagebox.showerror(APP_TITLE, "Enter a valid due date as YYYY-MM-DD.", parent=self)
             return
         if completed and completed_date and not is_date_string(completed_date):
             messagebox.showerror(
@@ -1310,6 +1332,8 @@ class TaskDialog(tk.Toplevel):
             "completed": completed,
             "completion_date": completed_date or None,
         }
+        if self.due_var is not None:
+            self.result["due_date"] = due or None
         close_modal_dialog(self)
 
 
@@ -1909,7 +1933,7 @@ class TodoTimerApp:
             key: max(body.measure(sample) + 20, heading.measure(TREE_COLUMN_LABELS[key] + " ↑") + 14)
             for key, sample in (
                 ("done", ""), ("priority", "A"),
-                ("created", "2000-12-31"), ("lastworked", "not started"),
+                ("created", "2000-12-31"), ("due", "! 2000-12-31"), ("lastworked", "not started"),
                 ("spent", "00:00:00 ▶"), ("today", "00:00:00"),
             )
         }
@@ -2291,6 +2315,7 @@ class TodoTimerApp:
         self.tree = ttk.Treeview(
             table_frame,
             columns=TREE_COLUMNS,
+            displaycolumns=TREE_COLUMNS if self.config.sqlite_file else TEXT_COLUMNS,
             show="headings",
             selectmode="browse",
         )
@@ -2299,6 +2324,7 @@ class TodoTimerApp:
             self.tree.column(
                 column,
                 width=self.tree_column_width(column),
+                minwidth=140 if column == "task" else MIN_TREE_COLUMN_WIDTH,
                 anchor=anchor,
                 stretch=stretch,
             )
@@ -2315,7 +2341,17 @@ class TodoTimerApp:
             table_frame, orient="vertical", command=self.tree.yview
         )
         y_scroll.grid(row=0, column=1, sticky="ns")
-        self.tree.configure(yscrollcommand=y_scroll.set)
+        x_scroll = ttk.Scrollbar(table_frame, orient="horizontal", command=self.tree.xview)
+        x_scroll.grid(row=1, column=0, sticky="ew")
+
+        def fit_columns(first, last):
+            x_scroll.set(first, last)
+            if float(first) == 0 and float(last) == 1:
+                x_scroll.grid_remove()
+            else:
+                x_scroll.grid()
+
+        self.tree.configure(yscrollcommand=y_scroll.set, xscrollcommand=fit_columns)
 
         self.tree.tag_configure("completed", foreground="#637080")
         self.tree.tag_configure("running", background="#e3f5eb", font=self.strong_font)
@@ -2556,11 +2592,18 @@ class TodoTimerApp:
             region = self.tree.identify_region(event.x, event.y)
             if region == "heading" and column:
                 text = COLUMN_TIPS[column]
-            elif region == "cell" and column in ("projects", "task"):
+            elif region == "cell" and column in ("projects", "task", "due"):
                 item_id = self.tree.identify_row(event.y)
                 if not item_id:
                     return
-                text = self.store.get_by_id(item_id).description
+                item = self.store.get_by_id(item_id)
+                if column == "due":
+                    if not item.due_date:
+                        return
+                    overdue = not item.completed and item.due_date < self.today_string()
+                    text = f"Overdue since {item.due_date}" if overdue else f"Due {item.due_date}"
+                else:
+                    text = item.description
             else:
                 return
             self.tree_tip.set_text(text)
@@ -4233,19 +4276,12 @@ class TodoTimerApp:
         item = self.selected_item()
         if item is None or self.legacy_file_blocked():
             return
-        dialog = TaskDialog(self.root, "Edit task", item=item)
+        dialog = TaskDialog(self.root, "Edit task", item=item, local_list=isinstance(self.store, SQLiteStore))
         self.root.wait_window(dialog)
         if not dialog.result:
             return
         try:
-            self.store.update_item(
-                item.id,
-                description=dialog.result["description"],
-                priority=dialog.result.get("priority") or None,
-                creation_date=dialog.result.get("creation_date") or None,
-                completed=bool(dialog.result.get("completed")),
-                completion_date=dialog.result.get("completion_date") or None,
-            )
+            self.store.update_item(item.id, **dialog.result)
             if item.completed:
                 if item.timer_started_at is not None:
                     now = datetime.now()
@@ -4815,15 +4851,9 @@ class TodoTimerApp:
 
     def tree_column_from_event(self, event: tk.Event[ttk.Treeview]) -> str | None:
         column_id = event.widget.identify_column(event.x)
-        if not column_id.startswith("#"):
+        if not column_id or column_id == "#0":
             return None
-        try:
-            index = int(column_id[1:]) - 1
-        except ValueError:
-            return None
-        if index < 0 or index >= len(TREE_COLUMNS):
-            return None
-        return TREE_COLUMNS[index]
+        return event.widget.column(column_id, "id")
 
     def on_tree_button_release(self, event: tk.Event[ttk.Treeview]) -> None:
         if event.widget.identify_region(event.x, event.y) == "heading":
@@ -4848,9 +4878,14 @@ class TodoTimerApp:
         self.refresh_tree()
 
     def sort_items_for_tree(self, items: list[TodoItem]) -> list[TodoItem]:
+        """Apply the active heading sort, leaving undated rows last in either direction."""
         column = self.column_sort_column
         if not column or self.column_sort_direction not in COLUMN_SORT_DIRECTIONS:
             return items
+        if column == "due":
+            dated = [item for item in items if item.due_date]
+            dated.sort(key=lambda item: item.due_date, reverse=self.column_sort_direction == "desc")
+            return dated + [item for item in items if not item.due_date]
 
         now = datetime.now()
         keys = {
@@ -4895,6 +4930,7 @@ class TodoTimerApp:
         ]
         items = self.sort_items_for_tree(items)
         now = datetime.now()
+        today = now.date().isoformat()
         for item in items:
             tags: tuple[str, ...] = tuple(
                 tag
@@ -4910,6 +4946,12 @@ class TodoTimerApp:
                 last_worked = item.last_worked_at.strftime("%Y-%m-%d")
             else:
                 last_worked = "not started"
+            due = item.due_date or ""
+            if due and not item.completed:
+                if due < today:
+                    due = f"! {due}"
+                elif due == today:
+                    due = "Today"
             spent = format_duration(item.total_elapsed_seconds(now))
             worked_today_seconds = self.current_worked_today_seconds(
                 item,
@@ -4929,6 +4971,7 @@ class TodoTimerApp:
                     "x" if item.completed else "",
                     item.priority or "",
                     item.creation_date or "",
+                    due,
                     last_worked,
                     spent + (" ▶" if item.timer_started_at else ""),
                     worked_today,
@@ -4966,6 +5009,7 @@ class TodoTimerApp:
         mode = (sqlite_mode, library, can_convert)
         if mode != self.storage_menu_state:
             self.storage_menu_state = mode
+            self.tree.configure(displaycolumns=TREE_COLUMNS if sqlite_mode else TEXT_COLUMNS)
             for label in ("Open archive.txt...", "Create new archive.txt..."):
                 self.file_menu.entryconfigure(label, state="disabled" if sqlite_mode else "normal")
             self.file_menu.entryconfigure("Upgrade this list...",
