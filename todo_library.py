@@ -282,6 +282,16 @@ class SQLiteStore(TodoStore):
             rows = self._read_tasks(db, False)
             totals = self.sessions.totals(now)
             self.pending = self.sessions.pending_recovery()
+            self.sync_connected = bool(db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_pilot'"
+            ).fetchone())
+            self.sync_pending = False
+            self.last_sync = None
+            if self.sync_connected:
+                self.last_sync, pending = db.execute(
+                    "SELECT last_sync, EXISTS(SELECT 1 FROM sync_outbox) FROM sync_pilot"
+                ).fetchone()
+                self.sync_pending = bool(pending)
         current = {item.id: item for item in self.items}
         for index, row in enumerate(rows):
             if row.id in current:
