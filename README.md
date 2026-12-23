@@ -6,7 +6,7 @@ TodoTimerTXT is a keyboard-driven desktop task list and timer. You can keep usin
 
 ## Run
 
-Use Python 3.10 or newer with Tkinter. The app and tests use only the Python standard library.
+Use Python 3.10 or newer with Tkinter. The desktop app and its tests use only the Python standard library.
 
 ```sh
 python todo_timer.pyw
@@ -112,6 +112,11 @@ x 2026-04-25 2026-04-23 Send invoice +client tid:invoice-1
 ## Local files and network access
 
 Settings live in `TodoTimerTXT/config.json` under the application data or configuration directory. The app keeps a full copy of each opened list under `TodoTimerTXT/todo_shadows/` to compare changes between launches. These files may contain private task text. An unreadable settings file is backed up before a replacement is written.
+
+The optional [account pilot](docs/account-pilot.md) adds **Tools → Sync
+account** only on configured installations. Sign-in and activation do not
+upload tasks, link a list or change how your timer works. You do not need
+an account, Firebase packages or Java to use the desktop app.
 
 ## Protected lists
 
