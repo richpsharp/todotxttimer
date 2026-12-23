@@ -184,6 +184,11 @@ class TodoItem:
         return self.task_id
 
     @property
+    def legacy_time_key(self) -> str:
+        """Return the date/description key used for daily time before persisted IDs."""
+        return json.dumps([self.creation_date or "", self.description], separators=(",", ":"))
+
+    @property
     def projects(self) -> list[str]:
         return split_task_description_tags(self.description)[1]
 
@@ -227,6 +232,7 @@ class AppConfig:
     sqlite_file: str = ""
     sqlite_library_id: str = ""
     pending_migration: str = ""
+    keep_text_files: list[str] = field(default_factory=list)
     update_repository: str = "origin"
     update_branch: str = "main"
     check_updates_on_startup: bool = True

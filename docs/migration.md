@@ -4,14 +4,23 @@
 
 ## Desktop pilot (step 5)
 
-The [desktop options](../README.md#local-sqlite-pilot) are for one computer.
-Use an empty library to try SQLite, or point both text paths at disposable
-copies before converting. Stop other writers and let Dropbox finish first.
-No account or internet connection is needed to manage tasks.
+The [guided upgrade](../README.md#upgrade-your-task-list) is for one
+computer. For testing, select disposable copies of **both** the task list
+and archive. Keep live multi-computer lists in text mode. No account or
+internet connection is needed to manage tasks.
 
-1. After confirmation, the app runs the step 4 checks and snapshots. It
-   saves the confirmed attempt ID in `pending_migration` and the target in
-   `sqlite_file` before promotion. No text path is repurposed.
+On startup, a loaded, unmarked text list gets an upgrade prompt.
+**Keep using text files** records its absolute path in `keep_text_files`.
+Closing the prompt does not record a decision. **File > Upgrade this list**
+offers the same prompt even after declining. **Upgrade now** creates a
+unique timestamped destination under `TodoTimerTXT/lists` in the user's
+local data folder: `%LOCALAPPDATA%` on Windows, `~/Library/Application Support`
+on macOS, or `$XDG_DATA_HOME` (default `~/.local/share`) on Linux.
+
+1. After confirmation, the app runs the step 4 checks and snapshots. If
+   staging or verification fails, the text list stays active. Only after
+   verification does the app save the attempt ID in `pending_migration`
+   and the target in `sqlite_file` before promotion. No text path is repurposed.
 2. It promotes the verified stage, backs up the version 2 database, then
    prepares the desktop schema. It publishes a local-only companion marker
    with the library ID, import time and source fingerprints. It does not
@@ -22,7 +31,8 @@ No account or internet connection is needed to manage tasks.
 4. If interrupted after confirmation was recorded, restart or choose
    **File > Reload** to finish the same attempt. A changed source or marker
    blocks completion. Keep both versions for review. A separate restored
-   library can be opened explicitly; this does not remove any marker.
+   library can be opened with **File > Open local list**; this does not
+   remove any marker.
 5. A missing, invalid or replaced library is not recreated. Locate the
    correct database or restore a backup to a new file. The app never
    silently resumes the old text list. If another window has saved newer
@@ -32,7 +42,9 @@ The desktop uses the computer's current local offset when importing old
 timestamps. For historical offset changes, use the named-zone Python
 import from step 3 before opening a version 2 library. Keep the database,
 backups and journal private. SQLite does not write task changes to the
-originals or share them with another computer.
+originals or share them with another computer. Opening a version 2 session
+database also takes a verified backup before upgrading it to desktop
+version 3. Version 1 interchange snapshots cannot be opened as live lists.
 
 ## Text protection (step 2)
 

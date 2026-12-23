@@ -35,6 +35,7 @@ class DesktopFixture(unittest.TestCase):
         self.folder = Path(resources.enter_context(TemporaryDirectory()))
         resources.enter_context(patch("todo_core.ConfigStore._default_path",
                                       return_value=self.folder / "config.json"))
+        resources.enter_context(patch.object(App, "local_list_folder", return_value=self.folder / "local"))
         resources.enter_context(patch.dict(
             App.__init__.__globals__, app_window_title=lambda _: "Test",
             activate_modal_dialog=lambda dialog, *a, **kw: dialog.withdraw(),
@@ -61,9 +62,9 @@ class SQLiteDesktopTest(DesktopFixture):
     def test_new_library_works_without_text_files_and_remembers_view(self):
         app = self.app
         with patch("tkinter.filedialog.asksaveasfilename", return_value=str(self.database)):
-            app.file_menu.invoke("New SQLite library...")
+            app.file_menu.invoke("New local list...")
         self.assertIsInstance(app.store, SQLiteStore)
-        self.assertIn("SQLite", app.todo_status_var.get())
+        self.assertIn("Local list", app.todo_status_var.get())
         self.assertFalse(app.archive_status_label.grid_info())
         for task in ("Beta +work tid:b", "Alpha +work tid:a", "Home +home tid:h"):
             app.quick_add_var.set(task)
@@ -107,7 +108,7 @@ class SQLiteDesktopTest(DesktopFixture):
         today = date.today().isoformat()
         tasks = report_tasks_in_range(app.store, None, today, today, archived=app.store.archived_items())
         self.assertEqual({task.description for task in tasks}, {"Doing", "Plan"})
-        self.assertEqual({task.source for task in tasks}, {"SQLite archive", "SQLite list"})
+        self.assertEqual({task.source for task in tasks}, {"Local archive", "Local list"})
         app.config.openai_api_key = "test-only"
         generate = Mock()
         with patch.dict(App.generate_report.__globals__, generate_openai_report=generate,
@@ -143,7 +144,126 @@ class SQLiteDesktopTest(DesktopFixture):
         self.assertFalse(app.config.worked_today_seconds)
         self.assertFalse(app.config.worked_today_active_started_at)
 
-    def test_cancel_then_convert_text_with_running_timer_and_archive(self):
+    def test_keep_text_remembers_this_list_but_still_allows_a_later_upgrade(self):
+        todo = self.folder / "work.txt"
+        todo.write_text("Meeting tid:work spent:00:05:00\n", encoding="utf-8")
+        self.app.open_file(str(todo))
+        with patch.object(self.app.root, "wait_window", lambda dialog: dialog.finish("keep")):
+            app = self.restart()
+        self.assertEqual(app.config_store.load().keep_text_files, [str(todo)])
+        self.assertFalse((self.folder / "local").exists())
+        self.assertFalse(list(self.folder.glob("*.migrated.json")))
+        with patch.object(app.root, "wait_window", side_effect=AssertionError):
+            app = self.restart()
+        self.assertEqual(app.store.path, todo)
+        with patch.object(app.root, "wait_window", lambda dialog: dialog.finish("upgrade")), \
+                patch("tkinter.filedialog.asksaveasfilename", side_effect=AssertionError):
+            app.file_menu.invoke("Upgrade this list...")
+        self.assertIsInstance(app.store, SQLiteStore)
+        self.assertEqual(app.store.get_by_id("work").time_spent_seconds, 300)
+        self.assertEqual(app.file_menu.entrycget("Upgrade this list...", "state"), "disabled")
+
+    def test_dismissing_upgrade_defers_it_and_a_missing_archive_keeps_text_active(self):
+        todo = self.folder / "work.txt"
+        todo.write_text("Still here tid:work\n", encoding="utf-8")
+        archive = self.folder / "missing.txt"
+        self.app.open_file(str(todo))
+        self.app.config.archive_file = str(archive)
+        self.app.config_store.save(self.app.config)
+        with patch.object(self.app.root, "wait_window", lambda dialog: dialog.destroy()):
+            app = self.restart()
+        self.assertEqual(app.config.keep_text_files, [])
+        self.assertFalse((self.folder / "local").exists())
+        with patch.object(app.root, "wait_window", lambda dialog: dialog.finish("upgrade")), \
+                patch("tkinter.messagebox.showerror") as error:
+            app = self.restart()
+        error.assert_called_once()
+        self.assertIn("text files are still in use", error.call_args.args[1])
+        self.assertEqual(app.store.path, todo)
+        self.assertTrue(app.tree.exists("work"))
+        self.assertFalse(app.config_store.load().sqlite_file)
+        self.assertFalse(list(self.folder.glob("*.migrated.json")))
+
+    def test_failed_verification_does_not_switch_or_protect_the_list(self):
+        todo = self.folder / "work.txt"
+        todo.write_text("Planning tid:work spent:120s\n", encoding="utf-8")
+        self.app.open_file(str(todo))
+        before = todo.read_bytes()
+        with patch.object(self.app.root, "wait_window", lambda dialog: dialog.finish("upgrade")), \
+                patch("todo_upgrade._verify_import", side_effect=ValueError("Task mismatch")), \
+                patch("tkinter.messagebox.showerror") as error:
+            app = self.restart()
+        self.assertIn("Task mismatch", error.call_args.args[1])
+        self.assertEqual(app.store.path, todo)
+        self.assertEqual(app.store.get_by_id("work").time_spent_seconds, 120)
+        self.assertEqual(todo.read_bytes(), before)
+        self.assertFalse(app.config_store.load().pending_migration)
+        self.assertFalse(app.config.sqlite_file)
+        self.assertFalse(list(self.folder.glob("*.migrated.json")))
+        self.assertFalse(list((self.folder / "local").glob("*.sqlite3")))
+
+    def test_upgrade_recovers_a_timer_left_running_at_close_exactly_once(self):
+        todo = self.folder / "work.txt"
+        start = format_timestamp(datetime.now() - timedelta(minutes=5))
+        todo.write_text(f"Writing tid:work active:{start}\n", encoding="utf-8")
+        self.app.open_file(str(todo))
+        self.app.save_close_state()
+        prompts = []
+
+        def respond(dialog):
+            prompts.append(type(dialog).__name__)
+            if len(prompts) == 1:
+                dialog.finish("upgrade")
+            else:
+                dialog._finish("stop_at_close")
+
+        with patch.object(self.app.root, "wait_window", respond), \
+                patch("tkinter.messagebox.askyesno", side_effect=AssertionError):
+            app = self.restart()
+            app = self.restart()
+        self.assertEqual(prompts, ["UpgradeListDialog", "RunningTimerRecoveryDialog"])
+        self.assertFalse(app.store.running_items())
+        self.assertGreaterEqual(app.store.get_by_id("work").time_spent_seconds, 300)
+
+    def test_startup_preserves_daily_time_for_legacy_rows_without_ids(self):
+        todo = self.folder / "work.txt"
+        todo.write_text("Research spent:600s\n", encoding="utf-8")
+        config = self.app.config
+        config.last_file = str(todo)
+        config.worked_today_date = date.today().isoformat()
+        config.worked_today_seconds = {'["","Research"]': 240}
+        self.app.config_store.save(config)
+        with patch.object(self.app.root, "wait_window", lambda dialog: dialog.finish("upgrade")):
+            app = self.restart()
+        self.assertIsInstance(app.store, SQLiteStore)
+        self.assertEqual(app.total_worked_today_seconds(), 240)
+        self.assertEqual(app.store.items[0].time_spent_seconds, 600)
+        self.assertEqual(todo.read_text(encoding="utf-8"), "Research spent:600s\n")
+
+    def test_upgrade_with_yesterdays_close_does_not_count_today(self):
+        todo = self.folder / "work.txt"
+        yesterday = date.today() - timedelta(days=1)
+        todo.write_text(f"Writing tid:w active:{yesterday}-13-00-00\n", encoding="utf-8")
+        config = self.app.config
+        config.last_file = str(todo)
+        config.last_closed_at = f"{yesterday}-13-30-00"
+        config.worked_today_date = yesterday.isoformat()
+        config.worked_today_seconds = {"tid:w": 1800}
+        self.app.config_store.save(config)
+
+        def respond(dialog):
+            if isinstance(dialog, App.__init__.__globals__["UpgradeListDialog"]):
+                dialog.finish("upgrade")
+            else:
+                dialog._finish("stop_at_close")
+
+        with patch.object(self.app.root, "wait_window", respond):
+            app = self.restart()
+        self.assertIsInstance(app.store, SQLiteStore)
+        self.assertEqual(app.total_worked_today_seconds(), 0)
+        self.assertEqual(app.store.get_by_id("w").time_spent_seconds, 1800)
+
+    def test_startup_upgrades_running_timer_and_archive_without_a_file_picker(self):
         app = self.app
         todo = self.folder / "work.txt"
         archive = self.folder / "done.txt"
@@ -154,13 +274,17 @@ class SQLiteDesktopTest(DesktopFixture):
         app.set_archive_file(str(archive))
         shadow = app.todo_shadow.shadow_path_for(todo)
         before = [path.read_bytes() for path in (todo, archive, shadow)]
-        with patch("tkinter.filedialog.asksaveasfilename", return_value=str(self.database)), \
-                patch("tkinter.messagebox.askyesno", side_effect=[False, True, True]):
-            app.choose_sqlite("convert")
-            self.assertFalse(self.database.exists())
-            self.assertFalse(list(self.folder.glob("*.migrated.json")))
-            app.choose_sqlite("convert")
+        with patch("tkinter.filedialog.asksaveasfilename", side_effect=AssertionError), \
+                patch.object(app.root, "wait_window", lambda dialog: dialog.finish("upgrade")), \
+                patch("tkinter.messagebox.askyesno", return_value=True) as recovery:
+            app = self.restart()
+        recovery.assert_called_once()
         self.assertIsInstance(app.store, SQLiteStore)
+        self.assertEqual(app.store.path.parent, self.folder / "local")
+        self.assertEqual(str(app.store.path), app.config_store.load().sqlite_file)
+        journal = app.store.path.with_suffix(".sqlite3.upgrade")
+        self.assertEqual(next(journal.glob("todo_*.txt")).read_bytes(), before[0])
+        self.assertEqual(next(journal.glob("archive_*.txt")).read_bytes(), before[1])
         self.assertEqual(app.running_task().id, "work")
         marker = json.loads((self.folder / "work.txt.migrated.json").read_text(encoding="utf-8"))
         self.assertEqual(marker["library_id"], app.config.sqlite_library_id)
@@ -172,7 +296,7 @@ class SQLiteDesktopTest(DesktopFixture):
         app.quick_add()
         app.save_file()
         self.assertEqual([path.read_bytes() for path in (todo, archive, shadow)], before)
-        self.assertTrue(list(self.folder.glob("*_before_desktop_*.sqlite3")))
+        self.assertTrue(list(app.store.path.parent.glob("*_before_desktop_*.sqlite3")))
         todo.unlink()
         archive.unlink()
         with patch.object(TodoStore, "load", side_effect=AssertionError):

@@ -1,6 +1,6 @@
 # TodoTimerTXT
 
-TodoTimerTXT is a keyboard-driven desktop task list and timer. It uses plain UTF-8 text by default, with an optional single-computer SQLite library. The project was inspired by Gina Trapani’s todo.txt and [todotxt.net](https://github.com/benrhughes/todotxt.net).
+TodoTimerTXT is a keyboard-driven desktop task list and timer. You can keep using plain UTF-8 text or let the app manage your list on one computer. The project was inspired by Gina Trapani’s todo.txt and [todotxt.net](https://github.com/benrhughes/todotxt.net).
 
 ![The Windows task list with Meeting selected while the Proposal timer runs](docs/task-list.png)
 
@@ -14,30 +14,32 @@ python todo_timer.pyw
 
 On Windows, `pythonw todo_timer.pyw` runs without a console. Keep all `todo_*.py` files beside `todo_timer.pyw`. Include `assets/` for the optional Christmas decorations.
 
-## Local SQLite pilot
+## Upgrade your task list
 
-**Keep using text if you work across computers.** Updating alone does not
-convert anything. SQLite is local only: keep the live database outside
-Dropbox, OneDrive, network shares and the Git checkout.
+When TodoTimerTXT starts with a saved text list, it offers to upgrade that
+list and its configured archive. Nothing is upgraded until you choose.
 
-- **File → New SQLite library** starts empty. This is the safest way to
-  try it without converting a list. Choose a new local filename.
-- **File → Open SQLite library** opens an existing desktop library or
-  upgrades a version 2 session database after making a verified backup.
-  Version 1 interchange snapshots are not live libraries.
-- **File → Convert current list to SQLite** imports the current list and
-  configured archive after confirmation. Test with **copies of both files**.
-  Their contents stay unchanged, but a marker next to the task list protects
-  it from edits by marker-aware clients. Future work goes only to SQLite.
-- **File → Back up SQLite library** creates a timestamped snapshot. Use
-  [restore](#rehearse-an-upgrade) to recover to another filename, then
-  open the recovered copy. Do not edit a backup as your active library.
+- **Keep using text files** if you share this list through Dropbox, use
+  another computer or edit it outside the app. TodoTimerTXT remembers
+  your choice for this list. You can choose **File → Upgrade this list**
+  later. Closing the prompt defers the question until the next launch.
+- **Upgrade now** if you work on one computer. TodoTimerTXT picks the
+  location, backs up your files, and checks your tasks, archive and time
+  before switching. The original files stay unchanged. A small marker
+  next to the task list tells updated apps not to edit the old list.
 
-The status bar shows the selected database. Tasks, archive, timer history
-and time corrections live together. The app remembers the selection and
-works offline. Generating an OpenAI report still requires network access.
-To return to text, stop the timer and open an **unmarked** list. This
-does not export SQLite changes. See [desktop recovery](docs/migration.md#desktop-pilot-step-5).
+After upgrading, the status bar shows **Local list**. Tasks, archive and
+time are saved together on this computer, even offline. **New work does
+not go back to the text files or sync to other computers.** The app
+reopens the local list automatically. Generating an OpenAI report still
+requires network access.
+
+**File → Back up local list** creates a timestamped copy. Use **File →
+Open local list** to open a [restored copy](#rehearse-an-upgrade).
+**File → New local list** starts an empty list without changing the current
+one. Keep active local lists outside synced folders. To work on a different
+text list, stop the timer and open an unmarked text file.
+See [desktop recovery](docs/migration.md#desktop-pilot-step-5).
 
 ## Work with tasks
 

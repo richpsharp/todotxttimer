@@ -168,7 +168,7 @@ def _verify_import(
             if row[2:] != expected or not tid or (item.task_id and tid != item.task_id):
                 raise TodoFormatError(f"Task mismatch: {path} line {item.line_index + 1}.")
             daily = attributed.pop(task_id, 0)
-            legacy_key = json.dumps([item.creation_date or "", item.description], separators=(",", ":"))
+            legacy_key = item.legacy_time_key
             key = f"tid:{tid}"
             if item.timer_started_at:
                 if len(running) != 1 or running[0][0] != task_id:

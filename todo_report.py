@@ -74,9 +74,9 @@ def report_tasks_in_range(
                         for index, line in enumerate(archive) if line.strip()]
     for item in archived:
         if item.completed:
-            include(item, "archive.txt" if archive_path else "SQLite archive")
+            include(item, "archive.txt" if archive_path else "Local archive")
     for item in store.items:
-        include(item, "todo.txt" if archive_path else "SQLite list")
+        include(item, "todo.txt" if archive_path else "Local list")
     return sorted(
         tasks, key=lambda task: (task.activity_date, task.status, task.description.casefold())
     )
