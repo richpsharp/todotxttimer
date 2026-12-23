@@ -1,0 +1,158 @@
+"""Shared, bounded wire format for the disposable private sync pilot."""
+
+from collections import defaultdict
+import json
+import re
+
+from todo_core import TodoItem, parse_timestamp
+from todo_sessions import recorded_time
+
+
+# Explicit allowlists: no paths, settings, credentials, recovery rows or open timers.
+FIELDS = {
+    "tasks": ("id", "tid", "description", "priority", "creation_date", "completion_date",
+              "due_date", "completed", "archived", "opening_seconds", "last_worked_at"),
+    "work_sessions": ("id", "task_id", "worker_id", "device_id", "started_at", "start_offset",
+                      "ended_at", "end_offset", "revision", "start_operation", "end_operation"),
+    "time_adjustments": ("id", "task_id", "worker_id", "device_id", "recorded_at",
+                         "recorded_offset", "day", "seconds", "day_seconds", "reason"),
+}
+MAX_HISTORY_BYTES = 256 * 1024
+ID = re.compile("[0-9a-f]{32}")
+
+
+class SyncConflict(ValueError):
+    """The changes need review, not a blind overwrite."""
+
+
+def validate_batch(batch: dict) -> None:
+    """Validate an untrusted request or returned change batch.
+
+    Args:
+        batch: Operation UUID, integer base cursor and ordered list of
+            {kind, row} changes. Rows contain exactly the fields above.
+
+    Raises:
+        ValueError: Invalid identifiers, field types, dates or time records.
+    """
+    if (not isinstance(batch, dict) or batch.keys() != {"operation", "cursor", "changes"}
+            or not isinstance(batch["operation"], str) or not ID.fullmatch(batch["operation"])
+            or type(batch["cursor"]) is not int or batch["cursor"] < 0
+            or not isinstance(batch["changes"], list)):
+        raise ValueError("Invalid sync request.")
+    seen = set()
+    for change in batch["changes"]:
+        if not isinstance(change, dict) or change.keys() != {"kind", "row"}:
+            raise ValueError("Invalid change.")
+        kind, row = change["kind"], change["row"]
+        if (not isinstance(kind, str) or kind not in FIELDS or not isinstance(row, dict)
+                or row.keys() != set(FIELDS[kind])):
+            raise ValueError("Unexpected record fields.")
+        for key, value in row.items():
+            if key in ("id", "task_id", "worker_id", "device_id", "start_operation", "end_operation"):
+                if not isinstance(value, str) or not ID.fullmatch(value):
+                    raise ValueError("Invalid record identity.")
+            elif key in ("priority", "creation_date", "completion_date", "due_date", "last_worked_at"):
+                if value is not None and (not isinstance(value, str) or not value):
+                    raise ValueError("Invalid optional task field.")
+            elif key in ("description", "reason", "tid", "day"):
+                if not isinstance(value, str) or not value.strip() or "\x00" in value:
+                    raise ValueError("Invalid text field.")
+            elif type(value) is not int or abs(value) > 10**12:
+                raise ValueError("Invalid numeric field.")
+        key = kind, row["id"]
+        if key in seen:
+            raise ValueError("Repeated record in one batch.")
+        seen.add(key)
+        if kind == "tasks":
+            task = TodoItem(description=row["description"], task_id=row["tid"], priority=row["priority"],
+                            creation_date=row["creation_date"], completion_date=row["completion_date"],
+                            due_date=row["due_date"])
+            parse_timestamp(row["last_worked_at"])
+            if (task.priority != row["priority"] or task.description != row["description"]
+                    or row["opening_seconds"] < 0 or row["completed"] not in (0, 1)
+                    or row["archived"] not in (0, 1) or row["archived"] > row["completed"]):
+                raise ValueError("Invalid task.")
+        elif kind == "work_sessions":
+            recorded_time(row["started_at"], row["start_offset"])
+            recorded_time(row["ended_at"], row["end_offset"])
+            # Continuing after an idle/close decision also advances the revision.
+            if row["ended_at"] < row["started_at"] or row["revision"] < 2:
+                raise ValueError("Expected a stopped session.")
+        else:
+            at = recorded_time(row["recorded_at"], row["recorded_offset"])
+            seconds = row["seconds"]
+            if (row["day"] != at.date().isoformat() or not seconds
+                    or not seconds <= row["day_seconds"] <= max(seconds, 0)):
+                raise ValueError("Invalid time adjustment.")
+
+
+def exchange(history: list[dict], batch: dict) -> dict:
+    """Append an accepted request once and return the caller's missing suffix.
+
+    Args:
+        history: This account's committed, ordered batches. List position plus
+            one is the server revision. The bounded pilot keeps every receipt.
+        batch: Validated request with the last applied cursor. Empty changes
+            mean pull only and do not advance the revision.
+
+    Returns:
+        A dict with cursor and batches. An exact replay gets the original reply.
+
+    Raises:
+        SyncConflict: Stale task edit, reused ID, overlap or conflicting balance.
+        OverflowError: The disposable history has reached the pilot limit.
+    """
+    base = batch["cursor"]
+    if base > len(history):
+        raise SyncConflict("Unknown library revision.")
+    tasks, tids = {}, set()
+    balances = defaultdict(int)
+    intervals = []
+    records = set()
+    changed = set()
+    for revision, entry in enumerate([*history, batch], start=1):
+        incoming = revision > len(history)
+        if not incoming and entry["operation"] == batch["operation"]:
+            if entry != batch:
+                raise SyncConflict("Operation ID reused with different contents.")
+            return {"cursor": revision, "batches": history[base:revision]}
+        for change in entry["changes"]:
+            kind, row = change["kind"], change["row"]
+            identity = row["id"]
+            if kind == "tasks":
+                if incoming and identity in changed:
+                    raise SyncConflict("Both devices edited the same task.")
+                if not incoming and revision > base:
+                    changed.add(identity)
+                if identity in tasks:
+                    old = tasks[identity]
+                    if (old["tid"], old["opening_seconds"]) != (row["tid"], row["opening_seconds"]):
+                        raise SyncConflict("Task identity or opening balance changed.")
+                elif row["tid"] in tids:
+                    raise SyncConflict("The same text ID identifies two tasks.")
+                else:
+                    tids.add(row["tid"])
+                    balances[identity] = row["opening_seconds"]
+                tasks[identity] = row
+            else:
+                if row["task_id"] not in tasks or (kind, identity) in records:
+                    raise SyncConflict("Unknown task or duplicate time record.")
+                records.add((kind, identity))
+                if kind == "work_sessions":
+                    start, end = row["started_at"], row["ended_at"]
+                    if end > start:
+                        intervals.append((start, end))
+                    balances[row["task_id"]] += end - start
+                else:
+                    balances[row["task_id"]] += row["seconds"]
+    intervals.sort()
+    if any(first[1] > second[0] for first, second in zip(intervals, intervals[1:])):
+        raise SyncConflict("Overlapping work sessions.")
+    if any(seconds < 0 for seconds in balances.values()):
+        raise SyncConflict("Negative time balance.")
+    if batch["changes"]:
+        if len(json.dumps([*history, batch])) > MAX_HISTORY_BYTES:
+            raise OverflowError("Test library is full.")
+        history.append(batch)
+    return {"cursor": len(history), "batches": history[base:]}

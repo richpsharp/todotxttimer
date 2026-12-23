@@ -132,6 +132,7 @@ class AccessTest(unittest.TestCase):
     def test_api_rechecks_grant_and_does_not_trust_claims_in_the_body(self):
         db = Mock()
         owner = db.collection.return_value.document.return_value
+        owner.id = "actual"
         owner.get.return_value.exists = True
         owner.get.return_value.get.side_effect = ["active", "suspended"]
         with patch("service.api.connect", return_value=("app", db)):
