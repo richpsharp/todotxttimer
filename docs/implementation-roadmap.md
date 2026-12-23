@@ -28,7 +28,7 @@ users on text until Phase 2 passes. No account required for local work.
 | PR | Scope | Working checkpoint |
 | --- | --- | --- |
 | 7 | [Authentication, key administration and service authorization](account-pilot.md) | Test one redemption under concurrent requests, expiry, second-device sign-in, suspension and isolation of unrelated accounts. |
-| 8 | Manual sync of an empty or synthetic private library | On two installations send a task, session and adjustment in both directions. Replay requests and drop acknowledgments without duplicating work. |
+| 8 | [Manual sync of an empty or synthetic private library](manual-sync.md) | On two installations send a task, session and adjustment in both directions. Replay requests and drop acknowledgments without duplicating work. |
 | 9 | Coordinated migration and laptop connection | Two devices race with stale files and no marker. One import publishes. Join without re-importing the archive, balances or active timer. Also enroll a local-only library without rereading its original files. |
 | 10 | Background sync, offline merge and deletion handling | Disconnect both devices, add 1 h and 3 h to 5 h, complete on one, reconnect in either order. Expect 9 h and completed. Repeat, then test overlaps, edited text, deletion and loss of access. |
 | 11 | Multi-device pilot and user upgrade prompts | Run the walkthrough below with real test accounts, including recovery, and measure service cost. Make upgrade discoverable only after the pilot passes. |

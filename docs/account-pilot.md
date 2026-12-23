@@ -1,7 +1,8 @@
 # Account pilot (step 7)
 
-This is an opt-in test of **who can use the service**, not a way to sync a
-list yet. No tasks, timers, tags, files or settings go to the account API.
+This is an opt-in test of **who can use the service**. No tasks, timers,
+tags, files or settings go to the account endpoints. [Step 8](manual-sync.md)
+adds a separate manual sync endpoint for explicitly connected test lists.
 An unconfigured desktop has no account menu and makes no account requests.
 No service was deployed by adding these files.
 
@@ -148,5 +149,5 @@ a suspension or spend another invitation for an already active user.
 - The [server SDK bypasses Firestore rules](https://firebase.google.com/docs/firestore/security/get-started).
   Every future protected operation must verify the caller and recheck
   their current grant, including inside a transaction for protected writes.
-  The displayed status is not authorization. Library access and manual sync
-  are [later steps](implementation-roadmap.md).
+  The displayed status is not authorization. Existing-list enrollment and
+  automatic sync are [later steps](implementation-roadmap.md).

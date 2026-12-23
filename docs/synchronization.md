@@ -5,7 +5,9 @@
 
 ## Who can use the service?
 
-See the [account pilot](account-pilot.md) for the step 7 setup and tests.
+See the [account pilot](account-pilot.md) for step 7 and the
+[two-device walkthrough](manual-sync.md) for step 8. The latter uses a
+separate, bounded test history, not the production layout proposed below.
 
 An account identifies a person. An activation key enables sync for that
 account. Tag membership controls the shared records they can see. None
