@@ -1,6 +1,6 @@
 # TodoTimerTXT
 
-TodoTimerTXT is a keyboard-driven desktop task list and timer. It stores tasks in a plain UTF-8 text file. The project was inspired by Gina Trapani’s todo.txt and [todotxt.net](https://github.com/benrhughes/todotxt.net).
+TodoTimerTXT is a keyboard-driven desktop task list and timer. It uses plain UTF-8 text by default, with an optional single-computer SQLite library. The project was inspired by Gina Trapani’s todo.txt and [todotxt.net](https://github.com/benrhughes/todotxt.net).
 
 ![The Windows task list with Meeting selected while the Proposal timer runs](docs/task-list.png)
 
@@ -12,7 +12,32 @@ Use Python 3.10 or newer with Tkinter. The app and tests use only the Python sta
 python todo_timer.pyw
 ```
 
-On Windows, `pythonw todo_timer.pyw` runs without a console. Keep `todo_timer.pyw`, `todo_core.py` and `todo_report.py` together. Include `assets/` for the optional Christmas decorations.
+On Windows, `pythonw todo_timer.pyw` runs without a console. Keep all `todo_*.py` files beside `todo_timer.pyw`. Include `assets/` for the optional Christmas decorations.
+
+## Local SQLite pilot
+
+**Keep using text if you work across computers.** Updating alone does not
+convert anything. SQLite is local only: keep the live database outside
+Dropbox, OneDrive, network shares and the Git checkout.
+
+- **File → New SQLite library** starts empty. This is the safest way to
+  try it without converting a list. Choose a new local filename.
+- **File → Open SQLite library** opens an existing desktop library or
+  upgrades a version 2 session database after making a verified backup.
+  Version 1 interchange snapshots are not live libraries.
+- **File → Convert current list to SQLite** imports the current list and
+  configured archive after confirmation. Test with **copies of both files**.
+  Their contents stay unchanged, but a marker next to the task list protects
+  it from edits by marker-aware clients. Future work goes only to SQLite.
+- **File → Back up SQLite library** creates a timestamped snapshot. Use
+  [restore](#rehearse-an-upgrade) to recover to another filename, then
+  open the recovered copy. Do not edit a backup as your active library.
+
+The status bar shows the selected database. Tasks, archive, timer history
+and time corrections live together. The app remembers the selection and
+works offline. Generating an OpenAI report still requires network access.
+To return to text, stop the timer and open an **unmarked** list. This
+does not export SQLite changes. See [desktop recovery](docs/migration.md#desktop-pilot-step-5).
 
 ## Work with tasks
 
@@ -50,7 +75,7 @@ x 2026-04-25 2026-04-23 Send invoice +client tid:invoice-1
 - `tid` is a stable task ID. Existing lines can omit it. The app assigns one to new and edited tasks. Use unique IDs and only one value per metadata field.
 - `spent` is accumulated time before the active session. The app also reads seconds such as `spent:90s`. `active` records the current session’s start. `lastworked` records the last stop or recorded work. Timestamps use local time.
 - Saving normalizes whitespace, metadata order and duration formatting. Blank lines are dropped. Keep a backup if you need the original formatting.
-- **Time worked today** counts tasks in the open list, including hidden rows. Archiving or deleting a task removes its contribution. Daily amounts live in the local settings.
+- **Time worked today** counts tasks in the open list, including hidden rows. Archiving or deleting a task removes its contribution. Daily amounts live in local settings for text lists and in the database for SQLite.
 
 ## Local files and network access
 
@@ -69,7 +94,7 @@ can also use **File → Save** later while the list is still open. This
 copy does not become your active list. Use **File → Open todo.txt** to
 work on a different list.
 
-This release does not create markers or switch to a database. An older
+Only a confirmed desktop conversion creates a migration marker. An older
 app or a computer that has not received the marker can still write to
 the original file. See [migration and recovery](docs/migration.md).
 
@@ -100,7 +125,7 @@ Use the `OPENAI_API_KEY` environment variable or **Tools → OpenAI key**. A sav
 ## Try SQLite import and export
 
 This standalone tool implements [roadmap step 1](docs/implementation-roadmap.md).
-The desktop app still uses text files. The tool does not read your configuration,
+The tool does not read your configuration,
 write migration markers, start timers or contact a server.
 
 From the checkout, point the commands at copies of your files in a private
@@ -203,7 +228,7 @@ Tests use temporary files and require no API key. The widget tests in `tests/tes
 
 ## Proposed design
 
-The [SQLite and collaboration design](docs/architecture.md) describes a possible upgrade, not current app behavior. See the [desktop and laptop migration](docs/migration.md) and [implementation order](docs/implementation-roadmap.md) for how existing text files would be handled.
+The [SQLite and collaboration design](docs/architecture.md) covers the local pilot and planned synchronization. See [migration](docs/migration.md) and the [implementation order](docs/implementation-roadmap.md).
 
 ## License
 

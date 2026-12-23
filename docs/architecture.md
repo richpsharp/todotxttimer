@@ -1,9 +1,9 @@
 # TodoTimerTXT: local storage and optional collaboration
 
 **Design proposal for [#151](https://github.com/richpsharp/todotxttimer/issues/151).**
-Nothing in this proposal changes an installation. Today's desktop app opens
-the last configured text file. The proposed app works from a per-device SQLite
-database. An account is only required to exchange records with other devices.
+The desktop app defaults to text. The [local pilot](../README.md#local-sqlite-pilot)
+offers opt-in SQLite storage on one computer. Accounts, synchronization
+and shared tasks below are planned, not available yet.
 
 ## Reading order
 

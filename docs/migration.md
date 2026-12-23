@@ -2,9 +2,41 @@
 
 [Design overview](architecture.md) | [Release checkpoints](implementation-roadmap.md)
 
-## What works now (step 2)
+## Desktop pilot (step 5)
 
-The desktop app still uses text files. It checks for the companion marker
+The [desktop options](../README.md#local-sqlite-pilot) are for one computer.
+Use an empty library to try SQLite, or point both text paths at disposable
+copies before converting. Stop other writers and let Dropbox finish first.
+No account or internet connection is needed to manage tasks.
+
+1. After confirmation, the app runs the step 4 checks and snapshots. It
+   saves the confirmed attempt ID in `pending_migration` and the target in
+   `sqlite_file` before promotion. No text path is repurposed.
+2. It promotes the verified stage, backs up the version 2 database, then
+   prepares the desktop schema. It publishes a local-only companion marker
+   with the library ID, import time and source fingerprints. It does not
+   include local paths, credentials or task descriptions.
+3. It records `sqlite_library_id` and clears the pending attempt. A timer
+   imported without a known close time can continue or stop at import.
+   Routine restarts offer the saved close or idle decision once.
+4. If interrupted after confirmation was recorded, restart or choose
+   **File > Reload** to finish the same attempt. A changed source or marker
+   blocks completion. Keep both versions for review. A separate restored
+   library can be opened explicitly; this does not remove any marker.
+5. A missing, invalid or replaced library is not recreated. Locate the
+   correct database or restore a backup to a new file. The app never
+   silently resumes the old text list. If another window has saved newer
+   work, reload before editing again.
+
+The desktop uses the computer's current local offset when importing old
+timestamps. For historical offset changes, use the named-zone Python
+import from step 3 before opening a version 2 library. Keep the database,
+backups and journal private. SQLite does not write task changes to the
+originals or share them with another computer.
+
+## Text protection (step 2)
+
+In text mode the app checks for the companion marker
 before opening a list, during the regular 60-second external-change check,
 before changing timers and before writing. It checks both files when
 archiving. The marker's presence is enough: no contents are interpreted.
@@ -25,8 +57,7 @@ To test on a **disposable list**:
 The checks cannot lock out another computer or make two file replacements
 atomic. A delayed marker or one arriving after the final check can still
 leave divergent copies. Keep the originals and review recovery copies
-before combining work. The conversion and connection flows below are
-planned, not enabled.
+before combining work. The cloud connection flow below is still planned.
 
 ## Local upgrade rehearsal (step 4)
 

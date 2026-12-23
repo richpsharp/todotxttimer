@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 from queue import Empty, SimpleQueue
 import re
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -43,6 +44,8 @@ from todo_core import (
     split_task_description_tags,
 )
 from todo_report import generate_openai_report, report_tasks_in_range
+from todo_library import SQLiteStore, mark_converted_list, open_library
+from todo_upgrade import copy_database, promote_upgrade, stage_upgrade
 
 APP_TITLE = "TodoTimerTXT"
 DEFAULT_IDLE_TIMEOUT_MINUTES = 10
@@ -1785,10 +1788,13 @@ class TodoTimerApp:
                 pass
 
         last_file = self.config.last_file.strip()
-        if last_file:
+        if self.config.sqlite_file:
+            self.open_sqlite(Path(self.config.sqlite_file), startup=True)
+        elif last_file:
             self.open_file(last_file)
         worked_today_date_changed = (
-            not self.migration_blocked and self.roll_over_worked_today_if_date_changed()
+            not self.config.sqlite_file and not self.migration_blocked
+            and self.roll_over_worked_today_if_date_changed()
         )
         self.update_connection_status()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -1801,7 +1807,9 @@ class TodoTimerApp:
         worked_today_date_changed: bool,
     ) -> None:
         """Delay timer recovery until the parent window can own a dialog."""
-        if not self.legacy_file_blocked():
+        if isinstance(self.store, SQLiteStore):
+            self.recover_sqlite_timer()
+        elif not self.config.sqlite_file and not self.legacy_file_blocked():
             self.restore_daily_timers()
             self.recover_left_running_timer()
             if self.store.running_items() or worked_today_date_changed:
@@ -1897,6 +1905,8 @@ class TodoTimerApp:
         menu = tk.Menu(self.root)
 
         file_menu = tk.Menu(menu, tearoff=False)
+        self.file_menu = file_menu
+        self.storage_menu_state = None
         file_menu.add_command(
             label="Open todo.txt...",
             accelerator=shortcut_label("open_file"),
@@ -1928,6 +1938,12 @@ class TodoTimerApp:
             label="Archive completed tasks",
             command=self.archive_completed_tasks,
         )
+        file_menu.add_separator()
+        file_menu.add_command(label="New SQLite library...", command=lambda: self.choose_sqlite("new"))
+        file_menu.add_command(label="Open SQLite library...", command=lambda: self.choose_sqlite("open"))
+        file_menu.add_command(label="Convert current list to SQLite...",
+                              command=lambda: self.choose_sqlite("convert"))
+        file_menu.add_command(label="Back up SQLite library...", command=lambda: self.choose_sqlite("backup"))
         file_menu.add_separator()
         file_menu.add_command(label="Exit", command=self.on_close)
         menu.add_cascade(label="File", menu=file_menu)
@@ -2556,8 +2572,9 @@ class TodoTimerApp:
         self.last_app_activity_at = datetime.now()
 
     def sync_config_from_state(self) -> None:
-        self.config.last_file = self.path_var.get().strip()
-        self.config.archive_file = self.archive_path_var.get().strip()
+        if not self.config.sqlite_file:
+            self.config.last_file = self.path_var.get().strip()
+            self.config.archive_file = self.archive_path_var.get().strip()
         self.config.project_filter = self.project_filter_var.get().strip()
         self.config.column_widths = self.current_tree_column_widths()
         self.config.window_geometry = self.root.geometry()
@@ -2672,6 +2689,11 @@ class TodoTimerApp:
         Returns:
             True when the current list must not be changed or reloaded in place.
         """
+        if isinstance(self.store, SQLiteStore):
+            if self.store.pending or self.config.pending_migration:
+                self.status_var.set("Resolve the pending timer before editing. Use File > Reload.")
+                return True
+            return False
         if self.migration_blocked:
             self.status_var.set("List protected. Open a different list to continue.")
             return True
@@ -2696,8 +2718,8 @@ class TodoTimerApp:
             self.refresh_tree()
         message = (
             f"{error}\n\nThis list may have been moved to a database. "
-            "This version cannot open that database. Use File > Open todo.txt "
-            "to work on a different list."
+            "Use File > Open SQLite library to select the converted database, "
+            "or open a different text list."
         )
         if running:
             message += "\nThe timer was stopped in this window only."
@@ -2814,6 +2836,8 @@ class TodoTimerApp:
 
     def confirm_pending_edits(self) -> bool:
         """Check for a late marker and offer recovery before switching lists or closing."""
+        if isinstance(self.store, SQLiteStore) and not self.store.has_unsaved_changes:
+            return True
         if not self.migration_blocked and self.legacy_file_blocked():
             return not self.todo_save_pending
         if self.migration_blocked:
@@ -2843,8 +2867,22 @@ class TodoTimerApp:
             messagebox.showerror(APP_TITLE, str(exc), parent=self.root)
             return False
 
-    def save_todo_file(self) -> bool:
-        """Return False if a conflict led to cancellation or reload."""
+    def save_todo_file(self, **timer_action) -> bool:
+        """Save edits to the active store only, returning False on cancellation or rollback.
+
+        Args:
+            **timer_action: SQLiteStore.save options for a timer change or undo
+                committed with the edited rows. Text mode updates items directly.
+        """
+        if isinstance(self.store, SQLiteStore):
+            try:
+                self.store.save(**timer_action)
+                return True
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                self.refresh_tree()
+                messagebox.showerror(APP_TITLE, f"Could not save the SQLite change.\n{exc}",
+                                     parent=self.root)
+                return False
         try:
             if not self.confirm_todo_save_target_is_current():
                 if not self.migration_blocked:
@@ -2865,7 +2903,8 @@ class TodoTimerApp:
     def check_for_external_todo_changes_if_due(self) -> None:
         """Periodically checks for todo.txt edits made outside the app."""
         if (
-            self.store.path is None
+            isinstance(self.store, SQLiteStore)
+            or self.store.path is None
             or self.migration_blocked
             or self.external_todo_change_prompt_open
             or datetime.now() < self.next_external_todo_check_at
@@ -2913,6 +2952,11 @@ class TodoTimerApp:
         now: datetime | None = None,
     ) -> bool:
         current = now or datetime.now()
+        if isinstance(self.store, SQLiteStore):
+            if self.store.day == current.date():
+                return False
+            self.store.reload()
+            return True
         today = current.date().isoformat()
         if self.config.worked_today_date == today:
             return False
@@ -2957,6 +3001,8 @@ class TodoTimerApp:
         now: datetime | None = None,
     ) -> int:
         current = now or datetime.now()
+        if isinstance(self.store, SQLiteStore):
+            return self.store.worked_today(item, current)
         self.roll_over_worked_today_if_date_changed(current)
         key = self.worked_today_task_signature(item)
         total = self.config.worked_today_seconds.get(key, 0)
@@ -2994,6 +3040,8 @@ class TodoTimerApp:
         item: TodoItem,
         now: datetime,
     ) -> None:
+        if isinstance(self.store, SQLiteStore):
+            return
         self.roll_over_worked_today_if_date_changed()
         key = self.worked_today_task_signature(item)
         started_at = parse_timestamp(
@@ -3328,7 +3376,7 @@ class TodoTimerApp:
         try:
             self.save_close_state()
             subprocess.Popen([sys.executable, str(script_path)], **restart_options)
-        except OSError as exc:
+        except (OSError, ValueError, sqlite3.Error) as exc:
             self.status_var.set("Updated, but restart failed.")
             messagebox.showerror(
                 APP_TITLE,
@@ -3345,8 +3393,8 @@ class TodoTimerApp:
             APP_TITLE,
             (
                 "TodoTimerTXT\n\n"
-                "A fresh Windows-friendly todo.txt app with built-in task timing.\n\n"
-                "Timer metadata is stored directly in each line using:\n"
+                "Task timing with text files or a local SQLite library.\n\n"
+                "In text mode, each task line can include:\n"
                 "  spent:HH:MM:SS\n"
                 "  lastworked:YYYY-MM-DD-HH-MM-SS\n"
                 "  active:YYYY-MM-DD-HH-MM-SS\n\n"
@@ -3365,12 +3413,158 @@ class TodoTimerApp:
             parent=self.root,
         )
 
+    def choose_sqlite(self, action: str) -> None:
+        """Select a local library, explicitly confirming any one-way conversion.
+
+        Args:
+            action: File menu command: new, open, convert or backup.
+        """
+        if self.config.pending_migration:
+            if action != "open":
+                self.status_var.set("Finish conversion with File > Reload, or open a restored library.")
+                return
+            if not messagebox.askyesno(
+                APP_TITLE, "Leave the pending conversion and open a different library?\n\n"
+                "The original files and conversion journal will be kept. No marker will be removed.",
+                default=messagebox.NO, parent=self.root,
+            ):
+                return
+        if action == "convert" and self.config.sqlite_file:
+            return
+        options = {
+            "parent": self.root, "filetypes": [("SQLite library", "*.sqlite3 *.db")],
+            "initialdir": os.environ.get("LOCALAPPDATA", str(self.config_store.path.parent)),
+        }
+        if action == "backup":
+            folder = filedialog.askdirectory(title="Back up SQLite library", parent=self.root)
+            if folder:
+                try:
+                    stamp = datetime.now().strftime("%Y_%m_%d_%H_%M_%S")
+                    path = Path(folder) / f"{self.store.path.stem}_backup_{stamp}.sqlite3"
+                    copy_database(self.store.path, path)
+                    self.status_var.set(f"Backup saved to {path}")
+                except (OSError, ValueError, sqlite3.Error) as exc:
+                    messagebox.showerror(APP_TITLE, f"Could not back up library.\n{exc}", parent=self.root)
+            return
+        if self.store.running_items() and action != "convert" and not (
+            isinstance(self.store, SQLiteStore) and self.store.pending
+        ):
+            messagebox.showwarning(APP_TITLE, "Stop the current timer before switching libraries.",
+                                   parent=self.root)
+            return
+        if action == "open":
+            path = filedialog.askopenfilename(title="Open SQLite library", **options)
+        else:
+            path = filedialog.asksaveasfilename(
+                title="Create library on this computer, outside Dropbox",
+                defaultextension=".sqlite3", initialfile="todotimer.sqlite3",
+                confirmoverwrite=False, **options,
+            )
+        if not path or not self.confirm_pending_edits():
+            return
+        if action == "convert":
+            if not self.store.path or self.legacy_file_blocked() or self.store.has_unsaved_changes:
+                self.status_var.set("Open and save the text list before converting.")
+                return
+            archive = self.config.archive_file or "None"
+            if self.quick_add_var.get().strip():
+                self.status_var.set("Finish your draft task before converting.")
+                return
+            if not messagebox.askyesno(
+                APP_TITLE,
+                f"Convert this list for use on this computer only?\n\n"
+                f"Tasks: {self.store.path}\nArchive: {archive}\n"
+                f"Tasks in list: {len(self.store.items)}\n"
+                f"Banked time: {format_duration(sum(t.time_spent_seconds for t in self.store.items))}\n"
+                f"Database: {path}\n\n"
+                "Dropbox will no longer sync your work. Keep using text if you work on "
+                "multiple computers. Store the database outside synced folders.\n\n"
+                "The originals stay unchanged. A migration marker next to the list will "
+                "prevent updated copies of TodoTimerTXT from editing it. No data is uploaded.",
+                default=messagebox.NO, parent=self.root,
+            ):
+                return
+        self.open_sqlite(Path(path), action=action)
+
+    def open_sqlite(self, path: Path, *, action: str = "open", startup: bool = False) -> None:
+        """Activate a verified database without falling back to the previous text list.
+
+        Args:
+            path: Local desktop library path.
+            action: Open an existing library, create a new one, or convert the current list.
+            startup: Require the remembered identity and defer recovery until Tk is visible.
+        """
+        path = path.absolute()
+        same = str(path) == self.config.sqlite_file
+        try:
+            if action == "new" and same:
+                raise TodoFormatError("Choose a new name. Restore the missing library from backup.")
+            if action == "convert":
+                if self.store.path.read_text(encoding="utf-8-sig") != self.store.loaded_content:
+                    raise TodoFormatError("The list changed outside the app. Reload before converting.")
+                archive = Path(self.config.archive_file) if self.config.archive_file else None
+                staged = stage_upgrade(self.store.path, path, archive_path=archive,
+                                       as_of=datetime.now().astimezone(), config=self.config)
+                proof = json.loads((staged.parent / "verified.json").read_text(encoding="utf-8"))
+                # A crash from here onward must resume this exact attempt, not the legacy path.
+                pending = replace(self.config, sqlite_file=str(path), sqlite_library_id="",
+                                  pending_migration=proof["attempt"])
+                self.config_store.save(pending)
+                self.config = pending
+                self.store = TodoStore()
+                self.path_var.set(str(path))
+                self.archive_path_var.set("")
+            resuming = bool(self.config.pending_migration) and (same or action == "convert")
+            if resuming:
+                promote_upgrade(path, expected_attempt=self.config.pending_migration)
+            library = open_library(
+                path, create=action == "new",
+                expected_id=self.config.sqlite_library_id if same else "",
+            )
+            updated = replace(
+                self.config, sqlite_file=str(path), sqlite_library_id=library.sessions.library_id,
+                pending_migration="",
+            )
+            if resuming:
+                mark_converted_list(path)
+            if not startup or resuming:
+                self.config_store.save(updated)
+            self.config = updated
+            self.store = library
+            self.last_stopped = None
+            self.check_in_prompt_buckets.clear()
+            self.todo_save_pending = self.migration_blocked = False
+            self.path_var.set(str(path))
+            self.archive_path_var.set("")
+            self.refresh_tree()
+            self.update_connection_status()
+            self.status_var.set(f"Local SQLite library: {path.name}")
+            if not startup:
+                self.recover_sqlite_timer()
+        except (OSError, ValueError, sqlite3.Error, KeyError, TypeError) as exc:
+            if self.config.pending_migration:
+                self.refresh_tree()
+                self.update_connection_status()
+                detail = ("Conversion paused. Use File > Reload to retry or open a restored "
+                          "SQLite library. Keep the conversion journal.")
+            elif startup:
+                detail = "Open the correct library or a restored copy. Text files were not reopened."
+            else:
+                detail = "The current list was not converted or replaced."
+            self.status_var.set(detail)
+            messagebox.showerror(APP_TITLE, f"Could not open {path}.\n{exc}\n\n{detail}", parent=self.root)
+
     def choose_file(self) -> None:
         path = self.ask_existing_text_file("Open todo.txt", "todo.txt")
         if path:
             self.open_file(path)
 
     def create_new_file(self) -> None:
+        if self.config.pending_migration or (
+            isinstance(self.store, SQLiteStore) and self.store.running_items()
+        ):
+            self.status_var.set("Finish conversion or stop the timer before creating another list.")
+            return
         path = self.ask_save_text_file("Create new todo.txt", "todo.txt")
         if path:
             self.open_file(path)
@@ -3456,17 +3650,41 @@ class TodoTimerApp:
         self.status_var.set(f"Archive file set to {archive_path}")
 
     def open_file(self, path: str) -> None:
+        if self.config.pending_migration:
+            self.status_var.set("Finish conversion with File > Reload before switching.")
+            return
+        if isinstance(self.store, SQLiteStore) and self.store.running_items():
+            messagebox.showwarning(APP_TITLE, "Stop the timer before opening another list.",
+                                   parent=self.root)
+            return
+        if self.config.sqlite_file and Path(path).resolve() == Path(self.config.sqlite_file).resolve():
+            messagebox.showwarning(APP_TITLE, "Use Open SQLite library for this database.", parent=self.root)
+            return
         try:
             check_legacy_file(Path(path))
             if not self.confirm_pending_edits():
                 return
             external_change = self.todo_shadow.detect_external_change(path)
+            target = TodoStore() if self.config.sqlite_file else self.store
             if external_change is None:
-                self.store.load(path)
+                target.load(path)
             else:
-                self.store.load_content(
+                target.load_content(
                     external_change.todo_path, external_change.disk_content
                 )
+            if self.config.sqlite_file:
+                previous = Path(self.config.last_file)
+                same_list = previous.resolve() == Path(path).resolve()
+                updated = replace(
+                    self.config, sqlite_file="", sqlite_library_id="", last_file=str(path),
+                    archive_file=self.config.archive_file if same_list else "",
+                    last_closed_at=self.config.last_closed_at if same_list else "",
+                )
+                self.config_store.save(updated)
+                self.store = target
+                self.config = updated
+                self.archive_path_var.set(self.config.archive_file)
+                self.last_stopped = self.deleted_task = self.hidden_addition = None
         except MigrationMarkerError as exc:
             if self.store.path == Path(path) or (
                 self.store.path is None and path == self.config.last_file.strip()
@@ -3534,6 +3752,43 @@ class TodoTimerApp:
             )
             starts[key] = format_timestamp(start)
 
+    def recover_sqlite_timer(self) -> None:
+        """Resolve the persisted idle, import or close decision for this library once."""
+        event = self.store.pending
+        if not event or self.config.pending_migration:
+            return
+        item = self.store.get_by_id(event.tid)
+        cutoff = event.cutoff.astimezone().replace(tzinfo=None)
+        self.idle_dialog_open = True
+        try:
+            if event.kind == "idle":
+                dialog = IdleTimerDialog(self.root, IdleTimerEvent(
+                    item.id, item.description, datetime.now(), cutoff, item.total_elapsed_seconds(cutoff),
+                ))
+                self.root.wait_window(dialog)
+                choice = dialog.result
+            elif event.kind == "close":
+                dialog = RunningTimerRecoveryDialog(self.root, item, cutoff, datetime.now())
+                self.root.wait_window(dialog)
+                choice = dialog.result
+            else:
+                keep = messagebox.askyesno(
+                    APP_TITLE, f"Continue the imported timer for {item.description}?\n\n"
+                    f"No stops it at the import time, {cutoff:%Y-%m-%d %H:%M:%S}.",
+                    parent=self.root,
+                )
+                choice = "continue" if keep else "stop_at_import"
+            self.store.sessions.resolve(event.id, choice, datetime.now().astimezone())
+            self.store.reload()
+            self.refresh_tree(select_item_id=item.id)
+            self.status_var.set("Timer running." if item.timer_started_at else "Timer stopped.")
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            messagebox.showerror(APP_TITLE, f"Timer recovery failed. Use File > Reload to retry.\n{exc}",
+                                 parent=self.root)
+        finally:
+            self.idle_dialog_open = False
+            self._record_app_activity()
+
     def recover_left_running_timer(self) -> None:
         if self.store.path is None:
             return
@@ -3600,12 +3855,22 @@ class TodoTimerApp:
             self.status_var.set(f"Could not save settings. {exc}")
 
     def reload_file(self) -> None:
+        if self.config.sqlite_file:
+            self.open_sqlite(Path(self.config.sqlite_file))
+            return
         if not self.store.path:
             self.choose_file()
             return
         self.open_file(str(self.store.path))
 
     def save_file(self) -> None:
+        if self.config.sqlite_file and not isinstance(self.store, SQLiteStore):
+            self.status_var.set("Open a verified library or use File > Reload to retry.")
+            return
+        if isinstance(self.store, SQLiteStore):
+            self.save_current_config()
+            self.status_var.set("Task changes are saved directly to SQLite.")
+            return
         if self.migration_blocked and self.store.path:
             self.save_recovery_copy()
             return
@@ -3639,6 +3904,15 @@ class TodoTimerApp:
                     "There are no completed tasks to archive.",
                     parent=self.root,
                 )
+                return
+            if isinstance(self.store, SQLiteStore):
+                if messagebox.askyesno(
+                    APP_TITLE, f"Archive {len(completed_keys)} completed task(s) in this library?",
+                    parent=self.root,
+                ):
+                    count = self.store.archive_completed()
+                    self.refresh_tree()
+                    self.status_var.set(f"Archived {count} completed task(s) in SQLite.")
                 return
             archive_path = self.ensure_archive_file_loaded()
             check_legacy_file(Path(archive_path))
@@ -3694,6 +3968,11 @@ class TodoTimerApp:
             )
 
     def generate_report(self) -> None:
+        if self.config.sqlite_file and (
+            not isinstance(self.store, SQLiteStore) or self.store.pending
+        ):
+            self.status_var.set("Open the library and resolve any pending timer before reporting.")
+            return
         if self.report_running:
             self.status_var.set("A report is already being generated.")
             return
@@ -3705,7 +3984,8 @@ class TodoTimerApp:
                 return
 
         archive_path = self.archive_path_var.get().strip()
-        if not archive_path:
+        sqlite_mode = isinstance(self.store, SQLiteStore)
+        if not sqlite_mode and not archive_path:
             messagebox.showinfo(
                 APP_TITLE,
                 "Choose or create an archive.txt file before generating a report.",
@@ -3715,8 +3995,8 @@ class TodoTimerApp:
                 archive_path = self.ensure_archive_file_loaded()
             except Exception:
                 return
-        archive_file = Path(archive_path)
-        if not archive_file.exists():
+        archive_file = None if sqlite_mode else Path(archive_path)
+        if archive_file and not archive_file.exists():
             messagebox.showerror(
                 APP_TITLE,
                 f"Archive file does not exist:\n{archive_file}",
@@ -3732,18 +4012,21 @@ class TodoTimerApp:
         start_date, end_date = dialog.result
 
         try:
-            tasks = report_tasks_in_range(self.store, archive_file, start_date, end_date)
+            tasks = report_tasks_in_range(
+                self.store, archive_file, start_date, end_date,
+                archived=self.store.archived_items() if sqlite_mode else None,
+            )
             if not tasks:
                 messagebox.showinfo(
                     APP_TITLE,
                     (
-                        "No archived or active todo.txt tasks were found between "
+                        "No archived or active tasks were found between "
                         f"{start_date} and {end_date}."
                     ),
                     parent=self.root,
                 )
                 return
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, sqlite3.Error) as exc:
             messagebox.showerror(APP_TITLE, f"Could not read tasks.\n{exc}", parent=self.root)
             return
 
@@ -3777,12 +4060,16 @@ class TodoTimerApp:
             self.store.add_item(item)
             if not item.creation_date and not item.completed:
                 item.creation_date = self.today_string()
-            if item.timer_started_at:
+            timer_action = {}
+            if isinstance(self.store, SQLiteStore):
+                if start:
+                    timer_action["start_tid"] = item.id
+            elif item.timer_started_at:
                 self.restore_daily_timers()
             elif start:
                 self.start_task_timer(item, datetime.now())
             try:
-                if not self.save_todo_file():
+                if not self.save_todo_file(**timer_action):
                     return
             finally:
                 # Keep the draft only if a reload actually discarded the addition.
@@ -3926,9 +4213,10 @@ class TodoTimerApp:
             now = datetime.now()
             daily_seconds = self.current_worked_today_seconds(item, now)
             position = self.store.items.index(item)
-            signature = self.worked_today_task_signature(item)
-            self.config.worked_today_seconds.pop(signature, None)
-            self.config.worked_today_active_started_at.pop(signature, None)
+            if not isinstance(self.store, SQLiteStore):
+                signature = self.worked_today_task_signature(item)
+                self.config.worked_today_seconds.pop(signature, None)
+                self.config.worked_today_active_started_at.pop(signature, None)
             self.store.delete_item(item.id)
             if not self.save_todo_file():
                 return
@@ -3958,9 +4246,9 @@ class TodoTimerApp:
             for index, task in enumerate(self.store.items):
                 task.line_index = index
             now = datetime.now()
-            if now.date() == deleted.day:
+            if now.date() == deleted.day and not isinstance(self.store, SQLiteStore):
                 self.set_worked_today_total(item, deleted.worked_today, now)
-            if not self.save_todo_file():
+            if not self.save_todo_file(restore_tid=item.id):
                 return
             self.reveal_task(item)
             self.status_var.set("Task restored.")
@@ -4017,6 +4305,14 @@ class TodoTimerApp:
                 )
                 return
             now = datetime.now()
+            if isinstance(self.store, SQLiteStore):
+                stopping = item.timer_started_at is not None
+                if self.save_todo_file(start_tid=None if stopping else item.id, stop=stopping, now=now):
+                    self.last_stopped = item if stopping else None
+                    self.check_in_prompt_buckets.pop(item.id, None)
+                    self.refresh_tree(select_item_id=None if keep_selection else item.id)
+                    self.status_var.set("Timer stopped." if stopping else "Timer started.")
+                return
             if item.timer_started_at is None:
                 switched = self.start_task_timer(item, now)
                 message = "Switched timers." if switched else "Timer started."
@@ -4051,6 +4347,13 @@ class TodoTimerApp:
             current_worked_today = self.current_worked_today_seconds(item, now)
             new_total = max(0, current_total + delta_seconds)
             actual_delta = new_total - current_total
+            if isinstance(self.store, SQLiteStore):
+                if actual_delta:
+                    self.store.sessions.adjust(item.id, actual_delta, "Manual adjustment", now.astimezone())
+                    self.store.reload()
+                    self.refresh_tree(select_item_id=item.id)
+                self.status_var.set(f"Adjusted tracked time to {format_duration(new_total)}.")
+                return
             new_worked_today = max(0, current_worked_today + actual_delta)
             item.set_todo_tid_if_missing()
             # Keep prior work separate from time available for reallocation.
@@ -4123,16 +4426,18 @@ class TodoTimerApp:
                     destination_item.creation_date = self.today_string()
                 self.store.add_item(destination_item)
 
-            transferred = self.apply_timer_reallocation(
-                source_item,
-                destination_item,
-                dialog.result.seconds,
-                now=datetime.now(),
-            )
+            if isinstance(self.store, SQLiteStore):
+                transferred = dialog.result.seconds
+                if not self.save_todo_file(start_tid=destination_item.id, transfer_seconds=transferred):
+                    return
+            else:
+                transferred = self.apply_timer_reallocation(
+                    source_item, destination_item, dialog.result.seconds, now=datetime.now(),
+                )
+                if not self.save_todo_file():
+                    return
             self.check_in_prompt_buckets.pop(source_item.id, None)
             self.check_in_prompt_buckets.pop(destination_item.id, None)
-            if not self.save_todo_file():
-                return
             self.save_current_config()
             self.refresh_tree(select_item_id=destination_item.id)
             self.status_var.set(
@@ -4225,6 +4530,8 @@ class TodoTimerApp:
         self.status_var.set(f"Opened {url}")
 
     def open_status_file(self, path: str | Path, label: str) -> None:
+        if self.config.sqlite_file and label in ("todo.txt", "archive.txt"):
+            return
         if not path:
             messagebox.showinfo(
                 APP_TITLE,
@@ -4536,7 +4843,29 @@ class TodoTimerApp:
         self.config_status_label.configure(
             foreground="#526270" if config_ok else "#8a6d00"
         )
-
+        library = isinstance(self.store, SQLiteStore)
+        sqlite_mode = bool(self.config.sqlite_file)
+        can_convert = self.store.path is not None and not sqlite_mode and not self.migration_blocked
+        mode = (sqlite_mode, library, can_convert)
+        if mode != self.storage_menu_state:
+            self.storage_menu_state = mode
+            for label in ("Open archive.txt...", "Create new archive.txt..."):
+                self.file_menu.entryconfigure(label, state="disabled" if sqlite_mode else "normal")
+            self.file_menu.entryconfigure("Convert current list to SQLite...",
+                                          state="normal" if can_convert else "disabled")
+            self.file_menu.entryconfigure("Back up SQLite library...", state="normal" if library else "disabled")
+            self.todo_status_label.configure(cursor="" if sqlite_mode else "hand2")
+            if sqlite_mode:
+                self.archive_status_label.grid_remove()
+            else:
+                self.archive_status_label.grid()
+        if sqlite_mode:
+            path = Path(self.config.sqlite_file)
+            ready = library and path.is_file() and not self.config.pending_migration
+            self.todo_status_var.set(("✓ SQLite: " if ready else "! SQLite: ") + path.name)
+            self.todo_status_tooltip.set_text(str(path))
+            self.todo_status_label.configure(foreground="#526270" if ready else "#8a6d00")
+            return
         todo_path = self.path_var.get().strip()
         todo_ok = bool(todo_path) and Path(todo_path).exists()
         todo_name = Path(todo_path).name if todo_path else "not loaded"
@@ -4769,6 +5098,13 @@ class TodoTimerApp:
         last_activity_at = max(
             item.timer_started_at, detected_at - timedelta(seconds=idle_seconds)
         )
+        if isinstance(self.store, SQLiteStore):
+            self.store.sessions.pause(
+                detected_at.astimezone(), last_activity=last_activity_at.astimezone(),
+            )
+            self.store.reload()
+            self.recover_sqlite_timer()
+            return True
         elapsed_to_last_activity = max(
             0,
             int((last_activity_at - item.timer_started_at).total_seconds()),
@@ -4881,7 +5217,12 @@ class TodoTimerApp:
 
     def _tick(self) -> None:
         try:
-            if self.migration_blocked:
+            if self.migration_blocked or (
+                self.config.sqlite_file and (
+                    not isinstance(self.store, SQLiteStore) or self.store.pending
+                    or self.config.pending_migration
+                )
+            ):
                 self.update_connection_status()
                 return
             new_day = self.roll_over_worked_today_if_date_changed()
@@ -4918,7 +5259,7 @@ class TodoTimerApp:
                 self._update_idle_status()
         except MigrationMarkerError as exc:
             self.legacy_file_blocked(exc)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, sqlite3.Error) as exc:
             self.status_var.set(f"Could not update the task list. {exc}")
         finally:
             if not self._closing:
@@ -4975,6 +5316,13 @@ class TodoTimerApp:
             return
         now = datetime.now()
         self.sync_config_from_state()
+        if self.config.sqlite_file:
+            self.config_store.save(self.config)
+            if (isinstance(self.store, SQLiteStore) and self.store.running_items()
+                    and not self.store.pending):
+                self.store.sessions.pause(now.astimezone())
+                self.store.reload()
+            return
         running = self.store.running_items()
         for item in running:
             self.finish_worked_today_segment(item, now)
@@ -4992,7 +5340,7 @@ class TodoTimerApp:
             return
         try:
             self.save_close_state()
-        except OSError as exc:
+        except (OSError, ValueError, sqlite3.Error) as exc:
             if not messagebox.askyesno(
                 APP_TITLE,
                 f"Could not save settings.\n{exc}\n\nClose anyway?",

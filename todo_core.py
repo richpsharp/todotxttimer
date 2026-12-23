@@ -224,6 +224,9 @@ class TodoItem:
 class AppConfig:
     last_file: str = ""
     archive_file: str = ""
+    sqlite_file: str = ""
+    sqlite_library_id: str = ""
+    pending_migration: str = ""
     update_repository: str = "origin"
     update_branch: str = "main"
     check_updates_on_startup: bool = True
