@@ -191,6 +191,9 @@ class TodoItem:
 class AppConfig:
     last_file: str = ""
     archive_file: str = ""
+    update_repository: str = "origin"
+    update_branch: str = "main"
+    check_updates_on_startup: bool = True
     openai_api_key: str = ""
     last_closed_at: str = ""
     project_filter: str = ""
