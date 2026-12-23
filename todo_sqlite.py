@@ -18,7 +18,7 @@ from todo_core import (
     parse_timestamp,
     serialize_todo_line,
 )
-from todo_sessions import SESSION_SCHEMA, SESSION_VERSION, import_time_state, recorded_time
+from todo_sessions import DESKTOP_VERSION, SESSION_SCHEMA, SESSION_VERSION, import_time_state, recorded_time
 
 
 SCHEMA_VERSION = 1
@@ -174,12 +174,15 @@ def export_files(database_path: Path, output_dir: Path) -> tuple[Path, Path]:
         version = database.execute("PRAGMA user_version").fetchone()[0]
         if version == SCHEMA_VERSION:
             query = "SELECT * FROM tasks WHERE archived = ? ORDER BY line_number"
-        elif version == SESSION_VERSION:
+        elif version in (SESSION_VERSION, DESKTOP_VERSION):
             if database.execute("SELECT 1 FROM timer_recoveries WHERE choice IS NULL").fetchone():
                 raise TodoFormatError("Resolve the pending timer recovery before exporting.")
             query = """SELECT t.*, b.banked_seconds, b.started_at, b.start_offset
                        FROM tasks t JOIN task_balances b ON t.id=b.task_id
-                       WHERE t.archived = ? ORDER BY t.line_number"""
+                       WHERE t.archived = ?"""
+            if version == DESKTOP_VERSION:
+                query += " AND NOT t.deleted"
+            query += " ORDER BY t.line_number"
         else:
             raise TodoFormatError(f"Unsupported schema version {version}.")
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -188,7 +191,7 @@ def export_files(database_path: Path, output_dir: Path) -> tuple[Path, Path]:
             with path.open("x", encoding="utf-8", newline="\n") as output:
                 rollback.callback(path.unlink)
                 for row in rows:
-                    if version == SESSION_VERSION:
+                    if version in (SESSION_VERSION, DESKTOP_VERSION):
                         seconds = row["banked_seconds"]
                         active = None
                         if row["started_at"] is not None:

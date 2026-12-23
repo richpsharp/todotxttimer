@@ -7,7 +7,7 @@
 The [command-line tool](../README.md#try-sqlite-import-and-export) creates
 one database per import. [The schema](../todo_sqlite.py) uses
 `PRAGMA user_version = 1` by default. Read-only export understands versions
-1 and 2. Neither is a live desktop library.
+1, 2 and 3. Only version 3 is a live desktop library.
 
 - `tasks.id` is an internal UUID. `tid` is the unique text ID across both
   files, assigned once on import when absent. `archived` and `line_number`
@@ -69,8 +69,24 @@ opens a new session at the answer. Resolution checks the session revision
 and commits once. A retry of the same choice returns false. Conflicting
 choices are rejected. Resolve first before exporting or changing timers.
 
+## Version 3: desktop library
+
+The [desktop store](../todo_library.py) initializes a new library or
+upgrades a verified version 2 database in one transaction following a
+timestamped backup. Version 1 snapshots must be exported first. The
+desktop adds a persistent identity and revision in `desktop_library`.
+Every desktop write checks the loaded revision inside a write transaction.
+Task changes and timer switches commit together. A stale view must reload.
+
+`tasks.deleted` hides a row without dropping sessions, adjustments or its
+identity. Undo restores the original row. Archive changes membership and
+order without destroying the history. Deleted rows are not included in
+text exports, reports or open-list totals. Backups preserve all rows.
+Reports currently use the same date selection and lifetime-time semantics
+as text mode; historical interval reporting is a later step.
+
 The following sections describe the target model, including future
-[roadmap steps](implementation-roadmap.md) for desktop storage and sync.
+[roadmap steps](implementation-roadmap.md) for sync.
 
 ## Target storage
 

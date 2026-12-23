@@ -16,6 +16,7 @@ from todo_core import AppConfig, TodoFormatError, format_timestamp, parse_timest
 
 
 SESSION_VERSION = 2
+DESKTOP_VERSION = 3
 SESSION_SCHEMA = f"""
 PRAGMA user_version = {SESSION_VERSION};
 
@@ -275,20 +276,46 @@ class SessionStore:
 
     def __init__(self, database_path: Path):
         self.uri = database_path.resolve().as_uri() + "?mode=rw"
+        self._connection: sqlite3.Connection | None = None
+        self.library_id = ""
+        self.revision = 0
 
     @contextmanager
-    def _transaction(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
-        """Lock before reading the open session so competing writers cannot both act on it."""
+    def transaction(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+        """Share one transaction for a task mutation and its associated timer change.
+
+        Args:
+            write: Lock before reading the session and reject stale desktop views.
+
+        Yields:
+            The current thread's connection for this store. Nested operations
+            commit or roll back with the outermost operation.
+        """
+        if self._connection is not None:
+            yield self._connection
+            return
         with closing(sqlite3.connect(self.uri, uri=True)) as db, db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys = ON")
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version != SESSION_VERSION:
+            if version == DESKTOP_VERSION:
+                identity, revision = db.execute("SELECT id, revision FROM desktop_library").fetchone()
+                if self.library_id and (identity, revision) != (self.library_id, self.revision):
+                    raise TodoFormatError("The library changed in another window. Reload before editing.")
+            elif version != SESSION_VERSION or self.library_id:
                 raise TodoFormatError(
-                    f"Session accounting requires schema {SESSION_VERSION}, got {version}."
+                    f"Unsupported session schema {version}."
                 )
-            yield db
+            self._connection = db
+            try:
+                yield db
+                if version == DESKTOP_VERSION and write:
+                    db.execute("UPDATE desktop_library SET revision=revision+1")
+            finally:
+                self._connection = None
+        if self.library_id and write:
+            self.revision += 1
 
     @staticmethod
     def _running(db: sqlite3.Connection) -> sqlite3.Row | None:
@@ -307,7 +334,7 @@ class SessionStore:
             Mapping of tid to TaskTime, including archived tasks. Pending timers
             accrue only to the proposed cutoff until the decision is recorded.
         """
-        with self._transaction() as db:
+        with self.transaction() as db:
             return _task_times(db, as_of)
 
     def start(self, tid: str, at: datetime, *, transfer_seconds: int = 0) -> None:
@@ -322,7 +349,7 @@ class SessionStore:
         now = _instant(at)
         if type(transfer_seconds) is not int or transfer_seconds < 0:
             raise ValueError("Transfer a whole, nonnegative number of seconds.")
-        with self._transaction(write=True) as db:
+        with self.transaction(write=True) as db:
             session = self._running(db)
             task = db.execute(
                 "SELECT id FROM tasks WHERE tid=? AND completed=0 AND archived=0", (tid,)
@@ -343,7 +370,7 @@ class SessionStore:
 
     def stop(self, at: datetime) -> None:
         """Bank the active interval once at the supplied local instant."""
-        with self._transaction(write=True) as db:
+        with self.transaction(write=True) as db:
             session = self._running(db)
             if session:
                 _finish(db, session, at, uuid.uuid4().hex)
@@ -360,7 +387,7 @@ class SessionStore:
         """
         if type(seconds) is not int or not seconds or not reason.strip():
             raise ValueError("A correction requires nonzero whole seconds and a reason.")
-        with self._transaction(write=True) as db:
+        with self.transaction(write=True) as db:
             session = self._running(db)
             task = db.execute("SELECT id FROM tasks WHERE tid=?", (tid,)).fetchone()
             if not task:
@@ -399,7 +426,7 @@ class SessionStore:
         Returns:
             Durable recovery ID to pass to resolve, even after reopening the database.
         """
-        with self._transaction(write=True) as db:
+        with self.transaction(write=True) as db:
             session = self._running(db)
             if not session or _instant(at) < session["started_at"]:
                 raise ValueError("No running timer at the requested time.")
@@ -412,7 +439,7 @@ class SessionStore:
 
     def pending_recovery(self) -> Recovery | None:
         """Read the outstanding decision, including the proposed end of work."""
-        with self._transaction() as db:
+        with self.transaction() as db:
             row = db.execute(
                 """SELECT r.*, t.tid FROM timer_recoveries r JOIN work_sessions s
                    ON s.id=r.session_id JOIN tasks t ON t.id=s.task_id WHERE r.choice IS NULL"""
@@ -438,7 +465,7 @@ class SessionStore:
         Raises:
             ValueError: Unknown, stale, conflicting or invalid recovery.
         """
-        with self._transaction(write=True) as db:
+        with self.transaction(write=True) as db:
             event = db.execute(
                 "SELECT * FROM timer_recoveries WHERE id=?", (recovery_id,)
             ).fetchone()

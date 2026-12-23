@@ -5,10 +5,12 @@ from __future__ import annotations
 import argparse
 from contextlib import closing
 from datetime import datetime, time
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 from tempfile import TemporaryDirectory
 import uuid
@@ -16,7 +18,7 @@ import uuid
 from todo_core import (
     AppConfig, TodoFormatError, TodoStore, check_legacy_file, format_timestamp, parse_timestamp,
 )
-from todo_sessions import SESSION_VERSION, recorded_time
+from todo_sessions import DESKTOP_VERSION, SESSION_VERSION, recorded_time
 from todo_sqlite import SCHEMA_VERSION, import_files
 
 
@@ -51,10 +53,10 @@ def _check_sidecars(path: Path) -> None:
             raise TodoFormatError(f"Close the database and review its SQLite sidecar: {sidecar}")
 
 
-def _verify_database(db: sqlite3.Connection) -> int:
+def verify_database(db: sqlite3.Connection) -> int:
     """Check the library format, SQLite integrity, relationships and pending timer."""
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version not in (SCHEMA_VERSION, SESSION_VERSION):
+    if version not in (SCHEMA_VERSION, SESSION_VERSION, DESKTOP_VERSION):
         raise TodoFormatError(f"Unsupported schema version {version}.")
     if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
         raise TodoFormatError("SQLite integrity check failed.")
@@ -65,7 +67,15 @@ def _verify_database(db: sqlite3.Connection) -> int:
                          t.completed, t.creation_date, t.completion_date, t.opening_seconds,
                          t.last_worked_at, t.active_since, tags.tag
                   FROM tasks t LEFT JOIN task_tags tags ON tags.task_id=t.id LIMIT 0""")
-    if version == SESSION_VERSION:
+    if version == DESKTOP_VERSION:
+        if len(db.execute("SELECT id, revision FROM desktop_library").fetchall()) != 1:
+            raise TodoFormatError("Expected one desktop library identity.")
+        if db.execute(
+            """SELECT 1 FROM tasks t JOIN work_sessions s ON s.task_id=t.id
+               WHERE (t.deleted OR t.archived OR t.completed) AND s.ended_at IS NULL"""
+        ).fetchone():
+            raise TodoFormatError("An inactive task has a running timer.")
+    if version in (SESSION_VERSION, DESKTOP_VERSION):
         if len(db.execute("SELECT worker_id, device_id FROM local_identity").fetchall()) != 1:
             raise TodoFormatError("Expected one local library identity.")
         if db.execute(
@@ -83,14 +93,19 @@ def _verify_database(db: sqlite3.Connection) -> int:
     return version
 
 
-def copy_database(source: Path, destination: Path, *, restore: bool = False) -> Path:
+def copy_database(
+    source: Path, destination: Path, *, restore: bool = False,
+    expected_library: tuple[str, int] | None = None,
+) -> Path:
     """Back up or restore a consistent SQLite snapshot to a new path.
 
     Args:
-        source: Existing version 1 snapshot or version 2 library, opened read-only.
+        source: Existing snapshot or library, opened read-only.
         destination: New file, never a replacement for an active database.
         restore: Give the restored installation a new device ID. Existing
             sessions retain their original device and worker IDs.
+        expected_library: For automatic backups, the (desktop library ID,
+            revision) allowed to be copied to the original list's folder.
 
     Returns:
         The verified destination path.
@@ -102,21 +117,44 @@ def copy_database(source: Path, destination: Path, *, restore: bool = False) -> 
     """
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(destination)
-    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=destination.parent) as folder:
+    # Never build an open database in the original, possibly synced folder.
+    if expected_library is None:
+        destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    staging = source.parent if expected_library is not None else destination.parent
+    with TemporaryDirectory(dir=staging) as folder:
         temporary = Path(folder) / "copy.sqlite3"
         temporary.touch(mode=0o600)
         with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)) as original:
             original.execute("BEGIN")
-            version = _verify_database(original)
+            version = verify_database(original)
+            if expected_library is not None and (
+                version != DESKTOP_VERSION or original.execute(
+                    "SELECT id, revision FROM desktop_library"
+                ).fetchone() != expected_library
+            ):
+                raise TodoFormatError("The local list changed. Reload before backing it up.")
             with closing(sqlite3.connect(temporary)) as copy, copy:
                 original.backup(copy)
-                if restore and version == SESSION_VERSION:
+                if restore and version in (SESSION_VERSION, DESKTOP_VERSION):
                     copy.execute("UPDATE local_identity SET device_id=?", (uuid.uuid4().hex,))
         with closing(sqlite3.connect(temporary.resolve().as_uri() + "?mode=ro", uri=True)) as copy:
-            _verify_database(copy)
+            verify_database(copy)
         _check_sidecars(destination)
-        _publish(temporary, destination)
+        try:
+            _publish(temporary, destination)
+        except OSError as exc:
+            if exc.errno != errno.EXDEV:
+                raise
+            # A rename cannot cross drives. Transfer only the closed snapshot
+            # and verify it again before publishing the final filename.
+            with TemporaryDirectory(dir=destination.parent) as transfer:
+                incoming = Path(transfer) / "backup.tmp"
+                incoming.touch(mode=0o600)
+                shutil.copyfile(temporary, incoming)
+                if _file_digest(temporary) != _file_digest(incoming):
+                    raise TodoFormatError("The backup changed while copying between drives.")
+                _check_sidecars(destination)
+                _publish(incoming, destination)
     return destination
 
 
@@ -132,7 +170,7 @@ def _verify_import(
         config: Saved daily totals, segment starts and close time for this import.
         as_of: Source-local instant used by the session importer.
     """
-    if _verify_database(db) != SESSION_VERSION:
+    if verify_database(db) != SESSION_VERSION:
         raise TodoFormatError("Staging requires a session database.")
     day = as_of.date().isoformat()
     midnight = datetime.combine(as_of.date(), time.min, as_of.tzinfo)
@@ -160,7 +198,7 @@ def _verify_import(
             if row[2:] != expected or not tid or (item.task_id and tid != item.task_id):
                 raise TodoFormatError(f"Task mismatch: {path} line {item.line_index + 1}.")
             daily = attributed.pop(task_id, 0)
-            legacy_key = json.dumps([item.creation_date or "", item.description], separators=(",", ":"))
+            legacy_key = item.legacy_time_key
             key = f"tid:{tid}"
             if item.timer_started_at:
                 if len(running) != 1 or running[0][0] != task_id:
@@ -312,11 +350,12 @@ def _verify_stage(journal: Path, manifest: dict) -> Path:
     return staged
 
 
-def promote_upgrade(database_path: Path) -> Path:
+def promote_upgrade(database_path: Path, *, expected_attempt: str = "") -> Path:
     """Publish a verified stage or finish recording an interrupted promotion.
 
     Args:
         database_path: Same local destination specified to stage_upgrade.
+        expected_attempt: Previously confirmed journal ID for desktop activation.
 
     Returns:
         The published path. Repeating this command never re-imports text or
@@ -328,6 +367,8 @@ def promote_upgrade(database_path: Path) -> Path:
     """
     journal = database_path.with_name(database_path.name + ".upgrade")
     manifest = json.loads((journal / "manifest.json").read_text(encoding="utf-8"))
+    if expected_attempt and manifest["attempt"] != expected_attempt:
+        raise TodoFormatError("The journal does not match the confirmed conversion.")
     if Path(manifest["destination"]) != database_path.absolute():
         raise TodoFormatError("The journal belongs to another destination.")
     receipt = journal / "promoted.json"
@@ -350,7 +391,7 @@ def promote_upgrade(database_path: Path) -> Path:
             raise FileExistsError(database_path)
         if db.execute("SELECT attempt FROM local_import").fetchall() != [(manifest["attempt"],)]:
             raise FileExistsError(database_path)
-        _verify_database(db)
+        verify_database(db)
     if not receipt.exists():
         with TemporaryDirectory(dir=journal) as folder:
             temporary = Path(folder) / receipt.name

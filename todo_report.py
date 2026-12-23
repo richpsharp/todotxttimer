@@ -37,10 +37,21 @@ def activity_date(item: TodoItem, start: str, end: str, today: str) -> str | Non
 
 
 def report_tasks_in_range(
-    store: TodoStore, archive_path: Path, start: str, end: str
+    store: TodoStore, archive_path: Path | None, start: str, end: str, *,
+    archived: list[TodoItem] | None = None,
 ) -> list[ReportTask]:
-    """Snapshot only the fields that will be sent, using a single clock reading."""
-    if store.path and store.path.samefile(archive_path):
+    """Select report fields from the open list and one archive source.
+
+    Args:
+        store: Current task list, including unarchived completed tasks.
+        archive_path: Separate archive in text mode, otherwise None.
+        start: Inclusive ISO start date.
+        end: Inclusive ISO end date.
+        archived: SQLite archive rows when no text archive is used.
+    """
+    if (archive_path is None) == (archived is None):
+        raise ValueError("Choose exactly one archive source.")
+    if archive_path and store.path and store.path.samefile(archive_path):
         raise ValueError("Choose separate files for the task list and archive.")
     now = datetime.now()
     today = now.date().isoformat()
@@ -57,14 +68,15 @@ def report_tasks_in_range(
                 format_duration(item.total_elapsed_seconds(now)),
             ))
 
-    with archive_path.open(encoding="utf-8-sig") as archive:
-        for index, line in enumerate(archive):
-            if line.strip():
-                item = parse_todo_line(line, line_index=index)
-                if item.completed:
-                    include(item, "archive.txt")
+    if archive_path is not None:
+        with archive_path.open(encoding="utf-8-sig") as archive:
+            archived = [parse_todo_line(line, line_index=index)
+                        for index, line in enumerate(archive) if line.strip()]
+    for item in archived:
+        if item.completed:
+            include(item, "archive.txt" if archive_path else "Local archive")
     for item in store.items:
-        include(item, "todo.txt")
+        include(item, "todo.txt" if archive_path else "Local list")
     return sorted(
         tasks, key=lambda task: (task.activity_date, task.status, task.description.casefold())
     )
