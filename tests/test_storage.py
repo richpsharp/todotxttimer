@@ -3,7 +3,9 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from todo_core import AppConfig, ConfigStore, TodoFormatError, TodoStore
+from todo_core import (
+    AppConfig, ConfigStore, MigrationMarkerError, TodoFormatError, TodoStore, check_legacy_file,
+)
 
 
 class TodoStorageTest(unittest.TestCase):
@@ -24,6 +26,70 @@ class TodoStorageTest(unittest.TestCase):
         self.store.save()
         self.assertEqual(self.archive.read_text(encoding="utf-8"), invalid)
         self.assertEqual(self.store.path, self.todo)
+
+    def test_custom_name_with_incomplete_marker_blocks_open_and_save(self) -> None:
+        other = self.todo.with_name("lab.tasks.txt")
+        other.write_text("Original\n", encoding="utf-8")
+        marker = other.with_name("lab.tasks.txt.migrated.json")
+        marker.write_text("{broken", encoding="utf-8")
+        with self.assertRaisesRegex(MigrationMarkerError, "lab.tasks.txt.migrated.json"):
+            self.store.load(other)
+        self.assertEqual(self.store.path, self.todo)
+        with self.assertRaises(MigrationMarkerError):
+            self.store.load_content(other, "New snapshot\n")
+        with self.assertRaises(MigrationMarkerError):
+            self.store.load(marker)
+        self.todo.with_name("todo.txt.migrated.json").touch()
+        self.store.add_from_text("Pending")
+        with self.assertRaises(MigrationMarkerError):
+            self.store.save()
+        self.assertTrue(self.store.has_unsaved_changes)
+        self.assertNotIn("Pending", self.todo.read_text(encoding="utf-8"))
+        self.assertEqual(marker.read_text(encoding="utf-8"), "{broken")
+
+    def test_unreadable_marker_check_is_not_permission_to_write(self) -> None:
+        with patch.object(Path, "lstat", side_effect=PermissionError("denied")):
+            with self.assertRaisesRegex(MigrationMarkerError, "denied"):
+                check_legacy_file(self.todo)
+
+    def test_both_sides_of_archive_are_protected(self) -> None:
+        self.archive.write_text("Earlier\n", encoding="utf-8")
+        before = self.todo.read_bytes(), self.archive.read_bytes()
+        for path in (self.todo, self.archive):
+            with self.subTest(path=path):
+                marker = path.with_name(path.name + ".migrated.json")
+                marker.touch()
+                with self.assertRaises(MigrationMarkerError):
+                    self.store.archive_completed(self.archive)
+                self.assertEqual((self.todo.read_bytes(), self.archive.read_bytes()), before)
+                self.assertEqual(len(self.store.items), 2)
+                marker.unlink()
+
+    def test_marker_between_archive_writes_restores_the_unmarked_archive(self) -> None:
+        self.archive.write_text("Earlier\n", encoding="utf-8")
+        before = self.todo.read_bytes(), self.archive.read_bytes()
+        save = self.store.save
+
+        def mark_then_save(*, archive_path):
+            self.todo.with_name("todo.txt.migrated.json").touch()
+            save(archive_path=archive_path)
+
+        with patch.object(self.store, "save", side_effect=mark_then_save):
+            with self.assertRaises(MigrationMarkerError):
+                self.store.archive_completed(self.archive)
+        self.assertEqual((self.todo.read_bytes(), self.archive.read_bytes()), before)
+        self.assertEqual(len(self.store.items), 2)
+
+    def test_marker_during_replace_retry_blocks_save(self) -> None:
+        before = self.todo.read_bytes()
+        self.store.add_from_text("Pending")
+        marker = self.todo.with_name("todo.txt.migrated.json")
+        with patch.object(Path, "replace", side_effect=PermissionError) as replace, \
+                patch("todo_core.time.sleep", side_effect=lambda _: marker.touch()):
+            with self.assertRaises(MigrationMarkerError):
+                self.store.save()
+        replace.assert_called_once()
+        self.assertEqual(self.todo.read_bytes(), before)
 
     def test_open_missing_file_does_not_recreate_it(self) -> None:
         with self.assertRaises(FileNotFoundError):

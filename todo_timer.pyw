@@ -22,11 +22,13 @@ import webbrowser
 from todo_core import (
     AppConfig,
     ConfigStore,
+    MigrationMarkerError,
     TodoFileChange,
     TodoFileShadow,
     TodoFormatError,
     TodoItem,
     TodoStore,
+    check_legacy_file,
     compose_task_description,
     extract_first_url,
     format_duration,
@@ -1709,7 +1711,6 @@ class TodoTimerApp:
         self.config.column_widths = self.normalized_tree_column_widths(
             self.config.column_widths
         )
-        worked_today_date_changed = self.roll_over_worked_today_if_date_changed()
         self.sort_mode = self.config.sort_mode or "priority"
         self.column_sort_column = (
             self.config.column_sort_column
@@ -1767,6 +1768,7 @@ class TodoTimerApp:
         self.hidden_addition: TodoItem | None = None
         self.deleted_task: DeletedTask | None = None
         self.todo_save_pending = False
+        self.migration_blocked = False
         self.tree_tip_after: str | None = None
         self._last_saved_column_widths: dict[str, int] = {}
 
@@ -1785,6 +1787,9 @@ class TodoTimerApp:
         last_file = self.config.last_file.strip()
         if last_file:
             self.open_file(last_file)
+        worked_today_date_changed = (
+            not self.migration_blocked and self.roll_over_worked_today_if_date_changed()
+        )
         self.update_connection_status()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.after(
@@ -1796,10 +1801,11 @@ class TodoTimerApp:
         worked_today_date_changed: bool,
     ) -> None:
         """Delay timer recovery until the parent window can own a dialog."""
-        self.restore_daily_timers()
-        self.recover_left_running_timer()
-        if self.store.running_items() or worked_today_date_changed:
-            self.save_current_config()
+        if not self.legacy_file_blocked():
+            self.restore_daily_timers()
+            self.recover_left_running_timer()
+            if self.store.running_items() or worked_today_date_changed:
+                self.save_current_config()
 
         self._tick()
         self.root.after(1000, lambda: self.check_for_updates(manual=False))
@@ -2641,7 +2647,7 @@ class TodoTimerApp:
 
     def accept_current_todo_file_as_baseline(self) -> None:
         """Stores the current todo.txt file as the external-change baseline."""
-        if self.store.path is None:
+        if self.store.path is None or self.legacy_file_blocked():
             return
         self.todo_save_pending = False
         self.deleted_task = None
@@ -2657,9 +2663,88 @@ class TodoTimerApp:
             datetime.now() + timedelta(seconds=EXTERNAL_TODO_CHECK_SECONDS)
         )
 
+    def legacy_file_blocked(self, error: MigrationMarkerError | None = None) -> bool:
+        """Stop using a migrated list until an explicit open succeeds.
+
+        Args:
+            error: A marker detected by a late storage check, if any.
+
+        Returns:
+            True when the current list must not be changed or reloaded in place.
+        """
+        if self.migration_blocked:
+            self.status_var.set("List protected. Open a different list to continue.")
+            return True
+        if error is None:
+            if self.store.path is None:
+                return False
+            try:
+                check_legacy_file(self.store.path)
+                return False
+            except MigrationMarkerError as exc:
+                error = exc
+
+        self.migration_blocked = True
+        now = datetime.now()
+        running = self.store.running_items()
+        for item in running:
+            self.finish_worked_today_segment(item, now)
+            item.stop_timer(now)
+        self.todo_save_pending = self.store.has_unsaved_changes
+        self.status_var.set("List protected. No further changes will be saved to this file.")
+        if self.store.path:
+            self.refresh_tree()
+        message = (
+            f"{error}\n\nThis list may have been moved to a database. "
+            "This version cannot open that database. Use File > Open todo.txt "
+            "to work on a different list."
+        )
+        if running:
+            message += "\nThe timer was stopped in this window only."
+        if self.todo_save_pending:
+            if messagebox.askyesno(
+                APP_TITLE,
+                message + "\n\nSave your unsaved work to a separate recovery file? "
+                "You can also do this later with File > Save.",
+                parent=self.root,
+            ):
+                self.save_recovery_copy()
+        else:
+            messagebox.showwarning(APP_TITLE, message, parent=self.root)
+        return True
+
+    def save_recovery_copy(self) -> bool:
+        """Write the protected in-memory list to a new file, never its original."""
+        path = filedialog.asksaveasfilename(
+            title="Save recovery copy",
+            initialfile=f"{self.store.path.stem}_recovery_{datetime.now():%Y_%m_%d_%H_%M_%S}.txt",
+            defaultextension=".txt",
+            filetypes=self.text_filetypes(),
+            confirmoverwrite=False,
+            parent=self.root,
+        )
+        if not path:
+            return False
+        destination = Path(path)
+        try:
+            check_legacy_file(destination)
+            if destination.resolve() == self.store.path.resolve():
+                raise ValueError("Choose a different filename for the recovery copy.")
+            content = self.store.serialize_content()
+            with destination.open("x", encoding="utf-8") as output:
+                output.write(content)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror(APP_TITLE, f"Could not save recovery copy.\n{exc}", parent=self.root)
+            return False
+        self.todo_save_pending = False
+        self.status_var.set(f"Recovery copy saved to {destination}")
+        return True
+
     def confirm_todo_save_target_is_current(self) -> bool:
         """Return False after a reload or cancellation."""
         self.ensure_file_loaded()
+        if self.legacy_file_blocked():
+            return False
         if not self.store.path.exists():
             recreate = messagebox.askyesno(
                 APP_TITLE,
@@ -2669,7 +2754,7 @@ class TodoTimerApp:
             if not recreate:
                 self.refresh_tree()
                 self.status_var.set("The file is missing. Changes are still unsaved.")
-            return recreate
+            return recreate and not self.legacy_file_blocked()
         change = self.todo_shadow.detect_external_change(
             self.store.path, self.store.loaded_content
         )
@@ -2690,6 +2775,8 @@ class TodoTimerApp:
             ),
             parent=self.root,
         )
+        if self.legacy_file_blocked():
+            return False
         if choice is True:
             self.reload_external_change(change)
             self.status_var.set("Reloaded todo.txt after external changes.")
@@ -2726,6 +2813,19 @@ class TodoTimerApp:
         self.refresh_tree()
 
     def confirm_pending_edits(self) -> bool:
+        """Check for a late marker and offer recovery before switching lists or closing."""
+        if not self.migration_blocked and self.legacy_file_blocked():
+            return not self.todo_save_pending
+        if self.migration_blocked:
+            if not self.todo_save_pending:
+                return True
+            choice = messagebox.askyesnocancel(
+                APP_TITLE,
+                "Save a separate recovery copy before leaving this protected list?\n"
+                "No discards unsaved work. Cancel keeps this window open.",
+                default=messagebox.CANCEL, parent=self.root,
+            )
+            return self.save_recovery_copy() if choice else choice is False
         if not self.store.has_unsaved_changes:
             return True
         choice = messagebox.askyesnocancel(
@@ -2747,9 +2847,13 @@ class TodoTimerApp:
         """Return False if a conflict led to cancellation or reload."""
         try:
             if not self.confirm_todo_save_target_is_current():
-                self.todo_save_pending = self.store.has_unsaved_changes
+                if not self.migration_blocked:
+                    self.todo_save_pending = self.store.has_unsaved_changes
                 return False
             self.store.save()
+        except MigrationMarkerError as exc:
+            self.legacy_file_blocked(exc)
+            return False
         except (OSError, ValueError):
             self.todo_save_pending = True
             self.refresh_tree()
@@ -2762,15 +2866,17 @@ class TodoTimerApp:
         """Periodically checks for todo.txt edits made outside the app."""
         if (
             self.store.path is None
+            or self.migration_blocked
             or self.external_todo_change_prompt_open
             or datetime.now() < self.next_external_todo_check_at
-            or self.store.has_unsaved_changes
         ):
             return
 
         self.next_external_todo_check_at = (
             datetime.now() + timedelta(seconds=EXTERNAL_TODO_CHECK_SECONDS)
         )
+        if self.legacy_file_blocked() or self.store.has_unsaved_changes:
+            return
         change = self.todo_shadow.detect_external_change(
             self.store.path, self.store.loaded_content
         )
@@ -2789,6 +2895,8 @@ class TodoTimerApp:
                 ),
                 parent=self.root,
             )
+            if self.legacy_file_blocked():
+                return
             if should_reload:
                 self.reload_external_change(change)
                 self.status_var.set("Reloaded todo.txt after external changes.")
@@ -3166,7 +3274,10 @@ class TodoTimerApp:
     def install_update(self, result: UpdateCheckResult) -> None:
         """Switch or fast-forward to the confirmed commit, then restart the app."""
         try:
-            if self.store.has_unsaved_changes or self.quick_add_var.get().strip():
+            pending = self.store.has_unsaved_changes
+            if self.store.path and self.legacy_file_blocked():
+                pending = self.todo_save_pending
+            if pending or self.quick_add_var.get().strip():
                 raise RuntimeError("Finish your pending task edits before updating.")
             if self.report_running:
                 raise RuntimeError("Wait for the current report before updating.")
@@ -3303,7 +3414,11 @@ class TodoTimerApp:
         )
         if not path:
             return ""
+        # The archive chooser may have stayed open while the list migrated.
+        if allow_existing and self.store.path:
+            check_legacy_file(self.store.path)
         try:
+            check_legacy_file(Path(path))
             Path(path).touch(exist_ok=False)
         except FileExistsError:
             if not allow_existing:
@@ -3319,6 +3434,11 @@ class TodoTimerApp:
         return path
 
     def set_archive_file(self, path: str) -> None:
+        try:
+            check_legacy_file(Path(path))
+        except MigrationMarkerError as exc:
+            messagebox.showwarning(APP_TITLE, str(exc), parent=self.root)
+            return
         archive_path = str(Path(path))
         self.archive_path_var.set(archive_path)
         self.config.archive_file = archive_path
@@ -3336,9 +3456,10 @@ class TodoTimerApp:
         self.status_var.set(f"Archive file set to {archive_path}")
 
     def open_file(self, path: str) -> None:
-        if not self.confirm_pending_edits():
-            return
         try:
+            check_legacy_file(Path(path))
+            if not self.confirm_pending_edits():
+                return
             external_change = self.todo_shadow.detect_external_change(path)
             if external_change is None:
                 self.store.load(path)
@@ -3346,9 +3467,19 @@ class TodoTimerApp:
                 self.store.load_content(
                     external_change.todo_path, external_change.disk_content
                 )
+        except MigrationMarkerError as exc:
+            if self.store.path == Path(path) or (
+                self.store.path is None and path == self.config.last_file.strip()
+            ):
+                self.path_var.set(path)
+                self.legacy_file_blocked(exc)
+            else:
+                messagebox.showwarning(APP_TITLE, str(exc), parent=self.root)
+            return
         except (OSError, ValueError) as exc:
             messagebox.showerror(APP_TITLE, f"Could not open {path}.\n{exc}", parent=self.root)
             return
+        self.migration_blocked = False
         self.restore_daily_timers()
         self.path_var.set(str(Path(path)))
         self.config.last_file = str(Path(path))
@@ -3438,6 +3569,8 @@ class TodoTimerApp:
         self.root.wait_window(dialog)
 
         try:
+            if self.legacy_file_blocked():
+                return
             if dialog.result == "stop_at_close":
                 self.config.worked_today_active_started_at.pop(
                     self.worked_today_task_signature(item), None
@@ -3473,6 +3606,9 @@ class TodoTimerApp:
         self.open_file(str(self.store.path))
 
     def save_file(self) -> None:
+        if self.migration_blocked and self.store.path:
+            self.save_recovery_copy()
+            return
         if not self.store.path:
             self.choose_file()
             return
@@ -3490,6 +3626,8 @@ class TodoTimerApp:
 
     def archive_completed_tasks(self) -> None:
         try:
+            if self.legacy_file_blocked():
+                return
             self.ensure_file_loaded()
             completed_keys = [
                 self.worked_today_task_signature(item)
@@ -3503,6 +3641,7 @@ class TodoTimerApp:
                 )
                 return
             archive_path = self.ensure_archive_file_loaded()
+            check_legacy_file(Path(archive_path))
             if not messagebox.askyesno(
                 APP_TITLE,
                 (
@@ -3525,6 +3664,11 @@ class TodoTimerApp:
             self.status_var.set(
                 f"Archived {archived_count} completed task(s) to {archive_path}"
             )
+        except MigrationMarkerError as exc:
+            if exc.path == self.store.path:
+                self.legacy_file_blocked(exc)
+            else:
+                messagebox.showwarning(APP_TITLE, str(exc), parent=self.root)
         except Exception as exc:
             messagebox.showerror(
                 APP_TITLE,
@@ -3623,7 +3767,7 @@ class TodoTimerApp:
 
     def quick_add(self, *, start: bool = False) -> None:
         text = self.quick_add_var.get().strip()
-        if not text:
+        if not text or self.legacy_file_blocked():
             return
         try:
             self.ensure_file_loaded()
@@ -3683,7 +3827,7 @@ class TodoTimerApp:
 
     def edit_selected(self) -> None:
         item = self.selected_item()
-        if item is None:
+        if item is None or self.legacy_file_blocked():
             return
         dialog = TaskDialog(self.root, "Edit task", item=item)
         self.root.wait_window(dialog)
@@ -3720,7 +3864,7 @@ class TodoTimerApp:
 
     def append_note_selected(self) -> None:
         item = self.selected_item()
-        if item is None:
+        if item is None or self.legacy_file_blocked():
             return
         dialog = QuickNoteDialog(self.root, item)
         self.root.wait_window(dialog)
@@ -3747,7 +3891,7 @@ class TodoTimerApp:
 
     def toggle_complete_selected(self) -> None:
         item = self.selected_item()
-        if item is None:
+        if item is None or self.legacy_file_blocked():
             return
         try:
             if item.timer_started_at is not None:
@@ -3770,13 +3914,13 @@ class TodoTimerApp:
 
     def delete_selected(self) -> None:
         item = self.selected_item()
-        if item is None:
+        if item is None or self.legacy_file_blocked():
             return
         if not messagebox.askyesno(
             APP_TITLE,
             f"Delete this task?\n\n{item.description}",
             parent=self.root,
-        ):
+        ) or self.legacy_file_blocked():
             return
         try:
             now = datetime.now()
@@ -3801,7 +3945,7 @@ class TodoTimerApp:
 
     def undo_delete(self) -> None:
         deleted = self.deleted_task
-        if deleted is None:
+        if deleted is None or self.legacy_file_blocked():
             return
         item = deleted.item
         if any(task.id == item.id for task in self.store.items):
@@ -3861,6 +4005,8 @@ class TodoTimerApp:
             self.toggle_task_timer(item)
 
     def toggle_task_timer(self, item: TodoItem, *, keep_selection: bool = False) -> None:
+        if self.legacy_file_blocked():
+            return
         try:
             self.ensure_file_loaded()
             if item.completed and item.timer_started_at is None:
@@ -3891,11 +4037,11 @@ class TodoTimerApp:
 
     def adjust_time_selected(self) -> None:
         item = self.selected_item()
-        if item is None:
+        if item is None or self.legacy_file_blocked():
             return
         dialog = AdjustTimeDialog(self.root, item)
         self.root.wait_window(dialog)
-        if dialog.result_minutes is None:
+        if dialog.result_minutes is None or self.legacy_file_blocked():
             return
         delta_seconds = dialog.result_minutes * 60
         try:
@@ -3928,6 +4074,8 @@ class TodoTimerApp:
             )
 
     def reallocate_time_selected(self) -> None:
+        if self.legacy_file_blocked():
+            return
         try:
             self.ensure_file_loaded()
             running = [
@@ -3966,7 +4114,7 @@ class TodoTimerApp:
                 selected_destination_id=selected_destination.id if selected_destination else None,
             )
             self.root.wait_window(dialog)
-            if not dialog.result:
+            if not dialog.result or self.legacy_file_blocked():
                 return
 
             destination_item = dialog.result.destination
@@ -4047,7 +4195,7 @@ class TodoTimerApp:
 
     def change_priority(self, direction: int | None) -> None:
         item = self.selected_item()
-        if item is None or item.completed:
+        if item is None or item.completed or self.legacy_file_blocked():
             return
         try:
             if direction is None:
@@ -4392,6 +4540,9 @@ class TodoTimerApp:
         todo_path = self.path_var.get().strip()
         todo_ok = bool(todo_path) and Path(todo_path).exists()
         todo_name = Path(todo_path).name if todo_path else "not loaded"
+        if self.migration_blocked:
+            todo_ok = False
+            todo_name += " (protected)"
         if self.todo_save_pending:
             todo_ok = False
             todo_name += " (unsaved)"
@@ -4604,7 +4755,7 @@ class TodoTimerApp:
             self.status_var.set("Start a timer before testing idle timeout.")
 
     def trigger_idle_timeout(self, idle_seconds: int) -> bool:
-        if self.idle_dialog_open:
+        if self.idle_dialog_open or self.legacy_file_blocked():
             return False
         running = self.store.running_items()
         if not running:
@@ -4655,6 +4806,8 @@ class TodoTimerApp:
     def _handle_idle_timer_choice(
         self, event: IdleTimerEvent, choice: str
     ) -> None:
+        if self.legacy_file_blocked():
+            return
         try:
             item = self.store.get_by_id(event.item_id)
         except KeyError:
@@ -4728,16 +4881,21 @@ class TodoTimerApp:
 
     def _tick(self) -> None:
         try:
+            if self.migration_blocked:
+                self.update_connection_status()
+                return
             new_day = self.roll_over_worked_today_if_date_changed()
             if new_day:
                 self.save_current_config()
             if self.root.grab_current() is None:
+                self.check_for_external_todo_changes_if_due()
+                if self.migration_blocked:
+                    return
                 self._check_idle_timer()
                 self._check_running_task_check_in()
                 self._check_active_without_timer()
                 if self._closing:
                     return
-                self.check_for_external_todo_changes_if_due()
             running = self.store.running_items()
             sort_by_time = (
                 self.sort_mode == "worked" or self.column_sort_column in {"spent", "today"}
@@ -4758,6 +4916,8 @@ class TodoTimerApp:
             self.update_connection_status()
             if not rebuild:
                 self._update_idle_status()
+        except MigrationMarkerError as exc:
+            self.legacy_file_blocked(exc)
         except (OSError, ValueError) as exc:
             self.status_var.set(f"Could not update the task list. {exc}")
         finally:
@@ -4811,6 +4971,8 @@ class TodoTimerApp:
         return max(0, minutes)
 
     def save_close_state(self) -> None:
+        if self.migration_blocked:
+            return
         now = datetime.now()
         self.sync_config_from_state()
         running = self.store.running_items()

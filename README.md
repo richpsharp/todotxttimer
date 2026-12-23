@@ -56,6 +56,23 @@ x 2026-04-25 2026-04-23 Send invoice +client tid:invoice-1
 
 Settings live in `TodoTimerTXT/config.json` under the application data or configuration directory. The app keeps a full copy of each opened list under `TodoTimerTXT/todo_shadows/` to compare changes between launches. These files may contain private task text. An unreadable settings file is backed up before a replacement is written.
 
+## Protected lists
+
+If a file named `work.txt.migrated.json` appears next to `work.txt`, the
+app stops using that list for edits. The same rule applies to any list
+name. A marker on the archive blocks archiving, not work on an unmarked
+list. Even an empty or damaged marker triggers protection.
+
+If you were timing a task, the timer stops in this window only. Save a
+**new recovery copy** to keep the elapsed time and any pending edits. You
+can also use **File → Save** later while the list is still open. This
+copy does not become your active list. Use **File → Open todo.txt** to
+work on a different list.
+
+This release does not create markers or switch to a database. An older
+app or a computer that has not received the marker can still write to
+the original file. See [migration and recovery](docs/migration.md).
+
 ## Updates
 
 Git is optional. **Help → Update Source** selects a configured remote (default
