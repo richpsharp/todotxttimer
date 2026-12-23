@@ -56,7 +56,25 @@ x 2026-04-25 2026-04-23 Send invoice +client tid:invoice-1
 
 Settings live in `TodoTimerTXT/config.json` under the application data or configuration directory. The app keeps a full copy of each opened list under `TodoTimerTXT/todo_shadows/` to compare changes between launches. These files may contain private task text. An unreadable settings file is backed up before a replacement is written.
 
-Git is optional. In a Git checkout on `main`, startup checks `origin/main` for updates. **Help → Check for Updates** runs the same check. Installation requires confirmation, a clean tracked checkout and a fast-forward.
+## Updates
+
+Git is optional. **Help → Update Source** selects a configured remote (default
+`origin`) or a GitHub repository (`owner/repo` or its HTTPS URL), plus a branch
+(default `main`). Use Git's credentials, not a token in the URL. **Save & Check**
+remembers the choice in `config.json` and checks it immediately. **Defaults**
+restores `origin`, `main` and startup checks.
+
+For example, keep `origin` and choose `multiuser` to try that branch. Check
+the repository and commit before confirming: the app will switch branches
+and run that code. Canceling leaves the checkout unchanged. Startup checks
+only run on the selected local branch; **Help → Check for Updates** can
+switch branches and works even with startup checks turned off.
+
+Updates require a clean tracked checkout and only fast-forward existing
+branches. Other repositories use separate local branches under `updates/`;
+the app never changes your remotes. To return, select `origin` and `main`.
+If a branch predates Update Source, close the app and use `git switch main`
+in the checkout before reopening it.
 
 **Tools → Generate report** sends matching tasks from the configured archive and the open list to OpenAI. This includes descriptions, notes, links, tags, activity dates, status and lifetime time totals. Tasks outside the current view can be included. The date range selects tasks using completion, last work and running session dates. The text files do not store a full time log.
 
