@@ -29,16 +29,28 @@ list and its configured archive. Nothing is upgraded until you choose.
   next to the task list tells updated apps not to edit the old list.
 
 After upgrading, the status bar shows **Local list**. Tasks, archive and
-time are saved together on this computer, even offline. **New work does
-not go back to the text files or sync to other computers.** The app
-reopens the local list automatically. Generating an OpenAI report still
-requires network access.
+time are saved together on this computer, even offline. The app reopens
+the local list automatically. Generating an OpenAI report still requires
+network access.
+
+**Automatic backups** go beside your original text list. For example,
+`work.txt` gets a snapshot named `work_backup_2026_12_23_09_30_00.sqlite3`.
+The app takes the first backup after upgrading, then a daily backup when
+there are changes. It also saves outstanding changes when you close the
+app or switch lists. Older backups are retained.
+
+**Backups do not sync edits.** Dropbox can copy these snapshots, but the
+app never writes new work back to the text files. Anyone with access to
+the folder can read the entire backup, including the archive and timer
+history. If a backup fails, your work is still saved locally. The status
+bar shows a warning and the app retries automatically.
 
 **File → Back up local list** creates a timestamped copy. Use **File →
 Open local list** to open a [restored copy](#rehearse-an-upgrade).
 **File → New local list** starts an empty list without changing the current
-one. Keep active local lists outside synced folders. To work on a different
-text list, stop the timer and open an unmarked text file.
+one. New and separately restored lists have no original folder, so use
+manual backups for them. Keep active local lists outside synced folders.
+To work on a different text list, stop the timer and open an unmarked text file.
 See [desktop recovery](docs/migration.md#desktop-pilot-step-5).
 
 ## Work with tasks

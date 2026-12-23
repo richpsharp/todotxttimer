@@ -291,6 +291,9 @@ class SQLiteDesktopTest(DesktopFixture):
         self.assertNotIn(str(self.folder), str(marker))
         self.assertFalse(app.config.pending_migration)
         self.assertEqual(app.store.archived_items()[0].id, "done")
+        snapshot, = self.folder.glob("work_backup_*.sqlite3")
+        self.assertRegex(snapshot.name, r"^work_backup_\d{4}(_\d{2}){5}\.sqlite3$")
+        self.assertEqual(open_library(snapshot).archived_items()[0].id, "done")
         app.stop_running_timer()
         app.quick_add_var.set("SQLite only tid:new")
         app.quick_add()
@@ -305,6 +308,86 @@ class SQLiteDesktopTest(DesktopFixture):
         self.assertTrue(app.tree.exists("new"))
         self.assertEqual(app.config.last_file, str(todo))
         self.assertEqual(app.config.archive_file, str(archive))
+
+    def test_automatic_backups_follow_revisions_across_restarts_and_close(self):
+        source = self.folder / "synced"
+        source.mkdir()
+        todo = source / "work.txt"
+        todo.write_text("Task tid:t spent:90s\n", encoding="utf-8")
+        app = self.app
+        app.open_file(str(todo))
+        app.open_sqlite(self.database, action="convert")
+        first, = source.glob("work_backup_*.sqlite3")
+        original = first.read_bytes()
+        app.save_close_state()
+        app = self.restart()
+        app.quick_add_var.set("New tid:new")
+        app.quick_add()
+        now = datetime.now()
+        app.store.back_up_changes(now)
+        self.assertEqual(list(source.glob("*.sqlite3")), [first])
+        tomorrow = now + timedelta(days=1)
+        app.store.back_up_changes(tomorrow)
+        daily, = set(source.glob("*.sqlite3")) - {first}
+        self.assertEqual(open_library(daily).get_by_id("t").time_spent_seconds, 90)
+        self.assertEqual(open_library(daily).get_by_id("new").description, "New")
+        app.store.back_up_changes(tomorrow + timedelta(days=1))
+        self.assertEqual(len(list(source.glob("*.sqlite3"))), 2)
+        app.tree.selection_set("new")
+        app.toggle_timer_selected()
+        app.save_close_state()
+        final, = set(source.glob("*.sqlite3")) - {first, daily}
+        self.assertEqual(open_library(final).pending.kind, "close")
+        self.assertEqual(first.read_bytes(), original)
+        self.assertEqual(todo.read_text(encoding="utf-8"), "Task tid:t spent:90s\n")
+
+    def test_switch_flushes_old_list_but_never_copies_unrelated_work(self):
+        app = self.app
+        todo = self.folder / "shared.txt"
+        todo.write_text("Shared tid:s\n", encoding="utf-8")
+        app.open_file(str(todo))
+        app.open_sqlite(self.database, action="convert")
+        first, = self.folder.glob("shared_backup_*.sqlite3")
+        app.quick_add_var.set("Last edit tid:edit")
+        app.quick_add()
+        app.open_sqlite(self.folder / "private.sqlite3", action="new")
+        final, = set(self.folder.glob("shared_backup_*.sqlite3")) - {first}
+        self.assertEqual(open_library(final).get_by_id("edit").description, "Last edit")
+        app.quick_add_var.set("Private tid:secret")
+        app.quick_add()
+        app.save_close_state()
+        self.restart()
+        self.assertEqual(set(self.folder.glob("*_backup_*.sqlite3")), {first, final})
+
+    def test_missing_backup_folder_does_not_block_local_work_and_retries(self):
+        app = self.app
+        folder = self.folder / "synced"
+        folder.mkdir()
+        todo = folder / "work.txt"
+        todo.write_text("Planning tid:plan\n", encoding="utf-8")
+        app.open_file(str(todo))
+        app.open_sqlite(self.database, action="convert")
+        moved = self.folder / "offline"
+        folder.rename(moved)
+        app.quick_add_var.set("More work tid:more")
+        app.quick_add()
+        with patch("tkinter.messagebox.showwarning") as warning:
+            app.save_close_state()
+        warning.assert_called_once()
+        self.assertFalse(folder.exists())
+        app = self.restart()
+        self.assertTrue(app.tree.exists("more"))
+        self.assertIn("backup failed", app.todo_status_var.get())
+        moved.rename(folder)
+        app.back_up_local_list()
+        self.assertEqual(len(list(folder.glob("work_backup_*.sqlite3"))), 1)
+        clock = Mock(wraps=datetime)
+        clock.now.return_value = datetime.now() + timedelta(minutes=6)
+        with patch.dict(App.back_up_local_list.__globals__, datetime=clock):
+            app.back_up_local_list()
+        app.update_connection_status()
+        self.assertNotIn("backup failed", app.todo_status_var.get())
+        self.assertEqual(len(list(folder.glob("work_backup_*.sqlite3"))), 2)
 
     def test_missing_database_never_opens_remembered_text_or_creates_a_replacement(self):
         app = self.app

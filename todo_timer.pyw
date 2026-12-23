@@ -522,14 +522,18 @@ class UpgradeListDialog(tk.Toplevel):
         ).grid(sticky="w", pady=(10, 8))
         ttk.Label(
             body, wraplength=440, justify="left",
-            text="New work will be saved only on this computer. Your original files "
-                 "will stay unchanged. Updated versions of TodoTimerTXT will no "
-                 "longer edit the old list.",
+            text="Your live list stays on this computer. The original files stay "
+                 "unchanged. Updated apps will no longer edit the old list.",
         ).grid(sticky="w")
         ttk.Label(
             body, wraplength=440, justify="left",
-            text="Use this list with Dropbox, another computer or a text editor? "
-                 "Choose Keep using text files. You can upgrade later from File.",
+            text=f"Automatic backups will go beside {store.path.name}. Anyone who can "
+                 "read that folder can see your tasks, archive and timer history.",
+        ).grid(sticky="w", pady=(8, 0))
+        ttk.Label(
+            body, wraplength=440, justify="left",
+            text="Backups do not sync edits. If you work on another computer or "
+                 "in a text editor, choose Keep using text files.",
         ).grid(sticky="w", pady=(8, 16))
         buttons = ttk.Frame(body)
         buttons.grid(sticky="e")
@@ -3498,6 +3502,28 @@ class TodoTimerApp:
             self.root.update_idletasks()
             self.open_sqlite(path, action="convert", startup=startup)
 
+    def back_up_local_list(self, *, final: bool = False) -> None:
+        """Report snapshot failures separately from saving the user's local work.
+
+        Args:
+            final: Save outstanding changes before a list switch, exit or restart.
+        """
+        if not isinstance(self.store, SQLiteStore):
+            return
+        try:
+            retrying = self.store.backup_error
+            self.store.back_up_changes(datetime.now(), final=final)
+            if retrying and not self.store.backup_error:
+                self.status_var.set("Automatic backup succeeded.")
+        except (OSError, ValueError, sqlite3.Error, KeyError, TypeError) as exc:
+            self.store.backup_error = str(exc)
+            self.status_var.set("Saved locally. Automatic backup failed. Use File > Back up local list.")
+            if final:
+                messagebox.showwarning(
+                    APP_TITLE, "Your work is saved on this computer, but the automatic backup "
+                    f"failed. Check the original list's folder.\n\n{exc}", parent=self.root,
+                )
+
     def choose_sqlite(self, action: str) -> None:
         """Select or back up a local list outside the guided upgrade flow.
 
@@ -3605,6 +3631,8 @@ class TodoTimerApp:
             )
             if resuming:
                 mark_converted_list(path)
+            if not same:
+                self.back_up_local_list(final=True)
             if not startup or resuming:
                 self.config_store.save(updated)
             self.config = updated
@@ -3616,11 +3644,12 @@ class TodoTimerApp:
             self.path_var.set(str(path))
             self.archive_path_var.set("")
             self.refresh_tree()
-            self.update_connection_status()
             self.status_var.set(
-                "Upgrade complete. New work is saved on this computer. Your original files were kept."
+                "Upgrade complete. Your live list is on this computer. Your original files were kept."
                 if resuming else "Local list opened."
             )
+            self.back_up_local_list()
+            self.update_connection_status()
             if not startup:
                 self.recover_sqlite_timer()
         except (OSError, ValueError, sqlite3.Error, KeyError, TypeError) as exc:
@@ -3760,6 +3789,7 @@ class TodoTimerApp:
                     external_change.todo_path, external_change.disk_content
                 )
             if self.config.sqlite_file:
+                self.back_up_local_list(final=True)
                 previous = Path(self.config.last_file)
                 same_list = previous.resolve() == Path(path).resolve()
                 updated = replace(
@@ -4949,9 +4979,14 @@ class TodoTimerApp:
         if sqlite_mode:
             path = Path(self.config.sqlite_file)
             ready = library and path.is_file() and not self.config.pending_migration
-            self.todo_status_var.set("✓ Local list" if ready else "! Local list unavailable")
-            self.todo_status_tooltip.set_text(str(path))
-            self.todo_status_label.configure(foreground="#526270" if ready else "#8a6d00")
+            if ready and self.store.backup_error:
+                self.todo_status_var.set("! Local list: backup failed")
+                self.todo_status_tooltip.set_text(f"{path}\nBackup failed: {self.store.backup_error}")
+                self.todo_status_label.configure(foreground="#8a6d00")
+            else:
+                self.todo_status_var.set("✓ Local list" if ready else "! Local list unavailable")
+                self.todo_status_tooltip.set_text(str(path))
+                self.todo_status_label.configure(foreground="#526270" if ready else "#8a6d00")
             return
         todo_path = self.path_var.get().strip()
         todo_ok = bool(todo_path) and Path(todo_path).exists()
@@ -5316,6 +5351,7 @@ class TodoTimerApp:
             if new_day:
                 self.save_current_config()
             if self.root.grab_current() is None:
+                self.back_up_local_list()
                 self.check_for_external_todo_changes_if_due()
                 if self.migration_blocked:
                     return
@@ -5409,6 +5445,7 @@ class TodoTimerApp:
                     and not self.store.pending):
                 self.store.sessions.pause(now.astimezone())
                 self.store.reload()
+            self.back_up_local_list(final=True)
             return
         running = self.store.running_items()
         for item in running:

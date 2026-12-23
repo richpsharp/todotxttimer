@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextlib import closing, contextmanager
 from dataclasses import fields, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 import sqlite3
@@ -12,7 +12,9 @@ from tempfile import TemporaryDirectory
 from typing import Iterator
 import uuid
 
-from todo_core import TodoFormatError, TodoItem, TodoStore, format_timestamp, parse_timestamp
+from todo_core import (
+    TodoFormatError, TodoItem, TodoStore, _atomic_write, format_timestamp, parse_timestamp,
+)
 from todo_sessions import DESKTOP_VERSION, SESSION_SCHEMA, SESSION_VERSION, SessionStore
 from todo_sqlite import SCHEMA
 from todo_upgrade import _check_sidecars, _publish, _verify_sources, copy_database, verify_database
@@ -122,7 +124,64 @@ class SQLiteStore(TodoStore):
         self.sessions.library_id = identity
         self.sessions.revision = revision
         self._saved: dict[str, TodoItem] = {}
+        journal = path.with_name(path.name + ".upgrade")
+        self.backup_journal = journal if journal.is_dir() else None
+        self.backed_up_revision = -1
+        self.next_backup_check = datetime.min
+        self.backup_error = ""
         self.reload()
+
+    def back_up_changes(self, now: datetime, *, final: bool = False) -> None:
+        """Save a verified snapshot beside the original text list after a change.
+
+        Args:
+            now: Local wall time for the daily schedule and timestamped filename.
+            final: Flush same-day edits before closing or leaving this list.
+
+        Raises:
+            OSError, ValueError, sqlite3.Error: The original location, library
+                identity or snapshot could not be verified. The live list stays open.
+        """
+        journal = self.backup_journal
+        revision = self.sessions.revision
+        if journal is None or revision == self.backed_up_revision:
+            return
+        if not final and now < self.next_backup_check:
+            return
+
+        # Retry an unavailable folder without doing filesystem I/O on every tick.
+        self.next_backup_check = now + timedelta(minutes=5)
+        identity = self.sessions.library_id
+        receipt = journal / "backup.json"
+        today = now.date().isoformat()
+        midnight = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        if receipt.exists():
+            previous = json.loads(receipt.read_text(encoding="utf-8"))
+            if previous["library_id"] != identity:
+                raise TodoFormatError("The backup record belongs to another list.")
+            if previous["revision"] == revision:
+                self.backed_up_revision = revision
+                self.next_backup_check = midnight if previous["day"] == today else now
+                self.backup_error = ""
+                return
+
+        # Never use the most recently opened text file as a backup destination.
+        manifest = json.loads((journal / "manifest.json").read_text(encoding="utf-8"))
+        todo = Path(manifest["sources"]["todo"]["path"])
+        if Path(manifest["destination"]) != self.path or not todo.is_absolute():
+            raise TodoFormatError("The upgrade record does not match this list.")
+        marker = todo.with_name(todo.name + ".migrated.json")
+        if json.loads(marker.read_text(encoding="utf-8"))["library_id"] != identity:
+            raise TodoFormatError("The original folder's marker belongs to another list.")
+        stamp = now.strftime("%Y_%m_%d_%H_%M_%S")
+        destination = todo.with_name(f"{todo.stem}_backup_{stamp}.sqlite3")
+        if destination.exists():
+            destination = todo.with_name(f"{todo.stem}_backup_{uuid.uuid4().hex[:8]}_{stamp}.sqlite3")
+        copy_database(self.path, destination, expected_library=(identity, revision))
+        _atomic_write(receipt, json.dumps({"library_id": identity, "revision": revision, "day": today}))
+        self.backed_up_revision = revision
+        self.next_backup_check = midnight
+        self.backup_error = ""
 
     @property
     def has_unsaved_changes(self) -> bool:

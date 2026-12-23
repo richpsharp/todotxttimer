@@ -2,16 +2,18 @@
 
 from contextlib import closing
 from datetime import datetime, timedelta
+import errno
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+import todo_upgrade
 from todo_core import TodoFormatError, TodoStore
-from todo_library import open_library
+from todo_library import mark_converted_list, open_library
 from todo_sqlite import export_files, import_files
-from todo_upgrade import copy_database, stage_upgrade
+from todo_upgrade import copy_database, promote_upgrade, stage_upgrade
 
 
 class LibraryTest(unittest.TestCase):
@@ -61,6 +63,63 @@ class LibraryTest(unittest.TestCase):
             with self.assertRaisesRegex(OSError, "out of space"):
                 open_library(self.path)
         self.assertEqual(before, self.path.read_bytes())
+
+    def test_same_second_backups_leave_the_first_snapshot_unchanged(self):
+        stage_upgrade(self.todo, self.path, as_of=self.now)
+        promote_upgrade(self.path)
+        store = open_library(self.path)
+        mark_converted_list(self.path)
+        now = self.now.replace(tzinfo=None)
+        store.back_up_changes(now)
+        first, = self.folder.glob("trial_backup_*.sqlite3")
+        before = first.read_bytes()
+        store.add_from_text("New tid:new")
+        store.save()
+        store.back_up_changes(now, final=True)
+        second, = set(self.folder.glob("trial_backup_*.sqlite3")) - {first}
+        self.assertTrue(second.name.endswith(now.strftime("_%Y_%m_%d_%H_%M_%S.sqlite3")))
+        self.assertEqual(first.read_bytes(), before)
+        self.assertEqual(open_library(second).get_by_id("new").description, "New")
+
+    def test_auto_backup_rejects_replaced_library_and_wrong_marker(self):
+        stage_upgrade(self.todo, self.path, as_of=self.now)
+        promote_upgrade(self.path)
+        store = open_library(self.path)
+        mark_converted_list(self.path)
+        now = self.now.replace(tzinfo=None)
+        self.path.rename(self.folder / "original.sqlite3")
+        open_library(self.path, create=True)
+        with self.assertRaisesRegex(TodoFormatError, "changed"):
+            store.back_up_changes(now)
+        marker = self.folder / "trial.txt.migrated.json"
+        marker.write_text('{"library_id":"unrelated"}', encoding="utf-8")
+        with self.assertRaisesRegex(TodoFormatError, "marker"):
+            store.back_up_changes(now, final=True)
+        self.assertFalse(list(self.folder.glob("trial_backup_*.sqlite3")))
+        self.assertFalse((self.folder / "library.sqlite3.upgrade" / "backup.json").exists())
+
+    def test_cross_drive_backup_publishes_only_a_verified_transfer(self):
+        store = open_library(self.path, create=True)
+        store.add_from_text("Example tid:e")
+        store.save()
+        synced = self.folder / "synced"
+        synced.mkdir()
+        snapshot = synced / "snapshot.sqlite3"
+        identity = store.sessions.library_id, store.sessions.revision
+        publish = todo_upgrade._publish
+
+        def publish_on_same_drive(source, destination):
+            if not source.is_relative_to(synced):
+                raise OSError(errno.EXDEV, "Different drives")
+            publish(source, destination)
+
+        with patch("todo_upgrade._publish", side_effect=publish_on_same_drive):
+            with patch("todo_upgrade.shutil.copyfile"), self.assertRaisesRegex(TodoFormatError, "drives"):
+                copy_database(self.path, snapshot, expected_library=identity)
+            self.assertEqual(list(synced.iterdir()), [])
+            copy_database(self.path, snapshot, expected_library=identity)
+        self.assertEqual(list(synced.iterdir()), [snapshot])
+        self.assertEqual(open_library(snapshot).get_by_id("e").description, "Example")
 
     def test_refuse_snapshot_stage_and_occupied_new_filename(self):
         import_files(self.todo, self.path)

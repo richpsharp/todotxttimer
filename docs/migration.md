@@ -42,9 +42,35 @@ The desktop uses the computer's current local offset when importing old
 timestamps. For historical offset changes, use the named-zone Python
 import from step 3 before opening a version 2 library. Keep the database,
 backups and journal private. SQLite does not write task changes to the
-originals or share them with another computer. Opening a version 2 session
+originals or merge edits from another computer. Opening a version 2 session
 database also takes a verified backup before upgrading it to desktop
 version 3. Version 1 interchange snapshots cannot be opened as live lists.
+
+### Automatic backups
+
+The desktop uses the original task path in the local upgrade journal,
+not the last text file in settings. The original folder must still have
+the matching `.migrated.json` marker. The task file itself need not be
+present. The app never reads a destination path from the marker.
+
+- On activation, take a snapshot if the current revision has not been
+  backed up. While open, take the next daily snapshot on the first check
+  after local midnight with outstanding changes. Flush outstanding edits
+  before switching lists, restarting or closing, after recording any timer
+  left running. Unchanged revisions do not produce extra copies.
+- Use the SQLite backup API, checking the library ID and revision in the
+  same read transaction. Verify the copy before publishing it beside the
+  original list as `<stem>_backup_YYYY_MM_DD_HH_MM_SS.sqlite3`. A same-second
+  collision adds a unique identifier before the timestamp. Record the
+  successful revision and date in `backup.json` in the local upgrade journal.
+- If the folder or marker is missing, or a backup fails, keep working
+  locally. Check the local list's status tooltip. The app retries after
+  five minutes and on close or reopen. Use **File > Back up local list**
+  for an immediate copy elsewhere. No automatic retention limit is applied.
+- These are full snapshots, not a synchronization channel. Keep the active
+  list outside Dropbox. [Restore a snapshot](../README.md#rehearse-an-upgrade)
+  to a new local filename before opening it. Standalone and restored copies
+  without an upgrade journal do not inherit a backup destination.
 
 ## Text protection (step 2)
 

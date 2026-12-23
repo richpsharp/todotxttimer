@@ -5,10 +5,12 @@ from __future__ import annotations
 import argparse
 from contextlib import closing
 from datetime import datetime, time
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 from tempfile import TemporaryDirectory
 import uuid
@@ -91,14 +93,19 @@ def verify_database(db: sqlite3.Connection) -> int:
     return version
 
 
-def copy_database(source: Path, destination: Path, *, restore: bool = False) -> Path:
+def copy_database(
+    source: Path, destination: Path, *, restore: bool = False,
+    expected_library: tuple[str, int] | None = None,
+) -> Path:
     """Back up or restore a consistent SQLite snapshot to a new path.
 
     Args:
-        source: Existing version 1 snapshot or version 2 library, opened read-only.
+        source: Existing snapshot or library, opened read-only.
         destination: New file, never a replacement for an active database.
         restore: Give the restored installation a new device ID. Existing
             sessions retain their original device and worker IDs.
+        expected_library: For automatic backups, the (desktop library ID,
+            revision) allowed to be copied to the original list's folder.
 
     Returns:
         The verified destination path.
@@ -110,13 +117,22 @@ def copy_database(source: Path, destination: Path, *, restore: bool = False) -> 
     """
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(destination)
-    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=destination.parent) as folder:
+    # Never build an open database in the original, possibly synced folder.
+    if expected_library is None:
+        destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    staging = source.parent if expected_library is not None else destination.parent
+    with TemporaryDirectory(dir=staging) as folder:
         temporary = Path(folder) / "copy.sqlite3"
         temporary.touch(mode=0o600)
         with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)) as original:
             original.execute("BEGIN")
             version = verify_database(original)
+            if expected_library is not None and (
+                version != DESKTOP_VERSION or original.execute(
+                    "SELECT id, revision FROM desktop_library"
+                ).fetchone() != expected_library
+            ):
+                raise TodoFormatError("The local list changed. Reload before backing it up.")
             with closing(sqlite3.connect(temporary)) as copy, copy:
                 original.backup(copy)
                 if restore and version in (SESSION_VERSION, DESKTOP_VERSION):
@@ -124,7 +140,21 @@ def copy_database(source: Path, destination: Path, *, restore: bool = False) -> 
         with closing(sqlite3.connect(temporary.resolve().as_uri() + "?mode=ro", uri=True)) as copy:
             verify_database(copy)
         _check_sidecars(destination)
-        _publish(temporary, destination)
+        try:
+            _publish(temporary, destination)
+        except OSError as exc:
+            if exc.errno != errno.EXDEV:
+                raise
+            # A rename cannot cross drives. Transfer only the closed snapshot
+            # and verify it again before publishing the final filename.
+            with TemporaryDirectory(dir=destination.parent) as transfer:
+                incoming = Path(transfer) / "backup.tmp"
+                incoming.touch(mode=0o600)
+                shutil.copyfile(temporary, incoming)
+                if _file_digest(temporary) != _file_digest(incoming):
+                    raise TodoFormatError("The backup changed while copying between drives.")
+                _check_sidecars(destination)
+                _publish(incoming, destination)
     return destination
 
 
