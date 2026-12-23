@@ -11,6 +11,7 @@ from tkinter import font as tkfont
 import unittest
 from unittest.mock import Mock, patch
 
+from todo_account import Account, AccountError
 from todo_core import TodoStore, format_timestamp
 from todo_library import SQLiteStore, open_library
 from todo_report import report_tasks_in_range
@@ -52,6 +53,72 @@ class DesktopFixture(unittest.TestCase):
             self.app = App()
             self.app.finish_startup_after_window_is_visible(False)
         return self.app
+
+
+class AccountDesktopTest(DesktopFixture):
+    def test_sign_in_activate_and_sign_out_leave_no_saved_credentials(self):
+        app = self.app
+        app.open_sqlite(self.folder / "local.sqlite3", action="new")
+        app.quick_add_var.set("Local only tid:local")
+        app.quick_add(start=True)
+        email, password, token, code = "tester@example.test", "test-password", "test-token", "test-code"
+        client = Mock()
+        pending = Account(email, "activation_required", token)
+        client.sign_in.return_value = pending
+        client.check_access.return_value = Account(email, "active", token)
+        actions = iter([("Sign in", [email, password]), ("Activate", [code]), ("Sign out", [])])
+
+        def respond(dialog):
+            action, values = next(actions)
+            body, = dialog.winfo_children()
+            entries = [w for w in body.winfo_children() if w.winfo_class() == "TEntry"]
+            for entry, value in zip(entries, values, strict=True):
+                if value != email:
+                    self.assertEqual(entry.cget("show"), "*")
+                entry.insert(0, value)
+            buttons = next(w for w in body.winfo_children() if w.winfo_class() == "TFrame")
+            next(b for b in buttons.winfo_children() if b.cget("text") == action).invoke()
+
+        with patch("todo_account.AccountClient.from_environment", return_value=client), \
+                patch.object(app.root, "wait_window", respond), \
+                patch.object(app, "run_in_background", side_effect=lambda work, done: done(work())):
+            app.manage_sync_account()
+            client.sign_in.assert_called_once_with(email, password)
+            client.check_access.assert_called_once_with(pending, code)
+            self.assertEqual(app.sync_account.status, "active")
+            app.save_current_config()
+            for path in self.folder.rglob("*"):
+                if path.is_file():
+                    contents = path.read_bytes()
+                    for value in (email, password, token, code):
+                        self.assertNotIn(value.encode(), contents, path.name)
+            app.manage_sync_account()
+        self.assertIsNone(app.sync_account)
+        self.assertEqual(app.store.running_items()[0].id, "local")
+
+    def test_unavailable_service_does_not_interrupt_a_text_timer(self):
+        app = self.app
+        todo = self.folder / "todo.txt"
+        todo.write_text("Local only tid:local\n", encoding="utf-8")
+        app.open_file(str(todo))
+        app.tree.selection_set("local")
+        app.toggle_timer_selected()
+        original = todo.read_bytes()
+        app.sync_account = Account("tester@example.test", "active", "test-token")
+        dialog = Mock(action=Mock())
+        with patch("todo_account.AccountClient.from_environment", return_value=Mock()), \
+                patch.dict(App.manage_sync_account.__globals__, SyncAccountDialog=Mock(return_value=dialog)), \
+                patch.object(app.root, "wait_window"), \
+                patch.object(app, "run_in_background") as run, patch("tkinter.messagebox.showerror") as error:
+            app.manage_sync_account()
+            self.assertTrue(app.account_request_running)
+            app.manage_sync_account()
+            run.assert_called_once()
+            run.call_args.args[1](AccountError("Offline"))
+            error.assert_called_once()
+        self.assertFalse(app.account_request_running)
+        self.assertEqual(app.store.running_items()[0].id, "local")
+        self.assertEqual(todo.read_bytes(), original)
 
 
 class SQLiteDesktopTest(DesktopFixture):

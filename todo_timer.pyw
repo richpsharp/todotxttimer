@@ -3,6 +3,7 @@ from __future__ import annotations
 import ctypes
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
+from functools import partial
 import json
 import math
 import os
@@ -20,6 +21,7 @@ from urllib.parse import urlsplit
 import uuid
 import webbrowser
 
+from todo_account import Account, AccountClient, AccountError
 from todo_core import (
     AppConfig,
     ConfigStore,
@@ -996,6 +998,81 @@ class ReportDateDialog(tk.Toplevel):
         close_modal_dialog(self)
 
 
+class SyncAccountDialog(tk.Toplevel):
+    """Collect one pilot account action. The app runs it after releasing the grab."""
+
+    def __init__(self, master: tk.Misc, client: AccountClient, account: Account | None):
+        super().__init__(master)
+        self.title("Sync account")
+        self.transient(master)
+        self.resizable(False, False)
+        self.action = None
+        body = ttk.Frame(self, padding=16)
+        body.grid()
+        body.columnconfigure(1, weight=1)
+        buttons = ttk.Frame(body)
+        buttons.grid(row=4, columnspan=2, sticky="e", pady=(14, 0))
+        ttk.Button(buttons, text="Close", command=lambda: close_modal_dialog(self)).pack(side="right")
+
+        def submit():
+            if account is None:
+                if not email.get().strip() or not password.get():
+                    (email if not email.get().strip() else password).focus_set()
+                    messagebox.showwarning(APP_TITLE, "Enter your email and password.", parent=self)
+                    return
+                self.action = partial(client.sign_in, email.get().strip(), password.get())
+            elif account.status == "activation_required":
+                if not code.get().strip():
+                    code.focus_set()
+                    messagebox.showwarning(APP_TITLE, "Enter your activation code.", parent=self)
+                    return
+                self.action = partial(client.check_access, account, code.get().strip())
+            elif account.status == "verify_email":
+                self.action = partial(client.send_verification, account)
+            else:
+                self.action = partial(client.check_access, account)
+            close_modal_dialog(self)
+
+        if account is None:
+            ttk.Label(body, text="Email").grid(row=0, column=0, sticky="w", padx=(0, 10))
+            email = ttk.Entry(body, width=36)
+            email.grid(row=0, column=1, sticky="ew")
+            ttk.Label(body, text="Password").grid(row=1, column=0, sticky="w", pady=6)
+            password = ttk.Entry(body, show="*", exportselection=False)
+            password.grid(row=1, column=1, sticky="ew")
+            label, focus = "Sign in", email
+        else:
+            ttk.Label(body, text=account.email, wraplength=380, style="Strong.TLabel").grid(
+                row=0, columnspan=2, sticky="w",
+            )
+            message = {
+                "active": "Account active. Task sync is not enabled yet.",
+                "suspended": "Access suspended. Contact your administrator.",
+                "verify_email": "Verify your email, then sign in again.",
+                "activation_required": "Activation code",
+            }[account.status]
+            ttk.Label(body, text=message).grid(row=1, columnspan=2, sticky="w", pady=6)
+            label, focus = "Check access", None
+            if account.status == "activation_required":
+                code = ttk.Entry(body, width=42, show="*", exportselection=False)
+                code.grid(row=2, columnspan=2, sticky="ew")
+                label, focus = "Activate", code
+            elif account.status == "verify_email":
+                label = "Send verification link"
+
+            def sign_out():
+                self.action = "sign_out"
+                close_modal_dialog(self)
+
+            ttk.Button(buttons, text="Sign out", command=sign_out).pack(side="left")
+
+        submit_button = ttk.Button(buttons, text=label, command=submit)
+        submit_button.pack(side="right", padx=8)
+        self.bind("<Escape>", lambda _: close_modal_dialog(self))
+        self.bind("<Return>", lambda _: submit())
+        activate_modal_dialog(self, master, focus_widget=focus or submit_button)
+
+
 class OpenAIKeyDialog(tk.Toplevel):
     def __init__(self, master: tk.Misc, current_key: str):
         super().__init__(master)
@@ -1814,6 +1891,8 @@ class TodoTimerApp:
         self.check_in_dialog_open = False
         self.update_check_running = False
         self.report_running = False
+        self.sync_account: Account | None = None
+        self.account_request_running = False
         self.check_in_prompt_buckets: dict[str, int] = {}
         self.active_without_timer_started_at: datetime | None = None
         self.active_without_timer_prompt_open = False
@@ -2136,6 +2215,8 @@ class TodoTimerApp:
         menu.add_cascade(label="View", menu=view_menu)
 
         tools_menu = tk.Menu(menu, tearoff=False)
+        if os.environ.get("TODOTIMER_SERVICE_URL") and os.environ.get("TODOTIMER_FIREBASE_API_KEY"):
+            tools_menu.add_command(label="Sync account...", command=self.manage_sync_account)
         tools_menu.add_command(
             label="Generate report...",
             command=self.generate_report,
@@ -4109,6 +4190,48 @@ class TodoTimerApp:
                 f"Could not archive completed tasks:\n{exc}",
                 parent=self.root,
             )
+
+    def manage_sync_account(self) -> None:
+        """Run an explicit pilot sign-in or access check without touching local tasks."""
+        if self.account_request_running:
+            self.status_var.set("Checking account access...")
+            return
+        try:
+            client = AccountClient.from_environment()
+        except ValueError:
+            messagebox.showerror(APP_TITLE, "Check the sync account service settings.", parent=self.root)
+            return
+        if client is None:
+            return
+        dialog = SyncAccountDialog(self.root, client, self.sync_account)
+        self.root.wait_window(dialog)
+        if dialog.action is None:
+            return
+        if dialog.action == "sign_out":
+            self.sync_account = None
+            self.status_var.set("Signed out. Your local list is unchanged.")
+            return
+
+        def finished(result):
+            self.account_request_running = False
+            if isinstance(result, Exception):
+                self.status_var.set("Account check failed. Your local list is unchanged.")
+                message = str(result) if isinstance(result, AccountError) else "Account service unavailable."
+                messagebox.showerror(APP_TITLE, message, parent=self.root)
+            elif result is None:
+                self.sync_account = None
+                self.status_var.set("Verification link sent. Sign in again after verifying your email.")
+            else:
+                self.sync_account = result
+                if result.status == "active":
+                    self.status_var.set("Account active. No tasks have been uploaded.")
+                else:
+                    self.status_var.set("Account access not active. Your local list is unchanged.")
+                    self.manage_sync_account()
+
+        self.account_request_running = True
+        self.status_var.set("Checking account access...")
+        self.run_in_background(dialog.action, finished)
 
     def configure_openai_key(self) -> None:
         dialog = OpenAIKeyDialog(self.root, self.config.openai_api_key)
