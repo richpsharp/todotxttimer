@@ -5,6 +5,8 @@
 
 ## Who can use the service?
 
+See the [account pilot](account-pilot.md) for the step 7 setup and tests.
+
 An account identifies a person. An activation key enables sync for that
 account. Tag membership controls the shared records they can see. None
 substitutes for the others.
@@ -15,7 +17,7 @@ substitutes for the others.
   Keep this tool separate from the distributed desktop app.
 - Sign in using Firebase Authentication. The service verifies identity,
   email and activation status. Redeem a code and grant access in one
-  transaction. Store a verifier, not the raw code. Retry by checking the
+  atomic commit. Store a verifier, not the raw code. Retry by checking the
   account's grant. Other devices sign in to the same account without a new
   code. [Firebase API keys](https://firebase.google.com/docs/projects/api-keys)
   are not activation codes.
