@@ -47,6 +47,7 @@ from todo_core import (
 )
 from todo_report import generate_openai_report, report_tasks_in_range
 from todo_library import SQLiteStore, mark_converted_list, open_library
+from todo_sync import apply_sync, prepare_sync
 from todo_upgrade import copy_database, promote_upgrade, stage_upgrade
 
 APP_TITLE = "TodoTimerTXT"
@@ -1046,7 +1047,7 @@ class SyncAccountDialog(tk.Toplevel):
                 row=0, columnspan=2, sticky="w",
             )
             message = {
-                "active": "Account active. Task sync is not enabled yet.",
+                "active": "Account active. Manual test sync is available.",
                 "suspended": "Access suspended. Contact your administrator.",
                 "verify_email": "Verify your email, then sign in again.",
                 "activation_required": "Activation code",
@@ -2217,6 +2218,7 @@ class TodoTimerApp:
         tools_menu = tk.Menu(menu, tearoff=False)
         if os.environ.get("TODOTIMER_SERVICE_URL") and os.environ.get("TODOTIMER_FIREBASE_API_KEY"):
             tools_menu.add_command(label="Sync account...", command=self.manage_sync_account)
+            tools_menu.add_command(label="Sync now...", command=self.sync_now)
         tools_menu.add_command(
             label="Generate report...",
             command=self.generate_report,
@@ -4224,7 +4226,7 @@ class TodoTimerApp:
             else:
                 self.sync_account = result
                 if result.status == "active":
-                    self.status_var.set("Account active. No tasks have been uploaded.")
+                    self.status_var.set("Account active. Manual test sync is available.")
                 else:
                     self.status_var.set("Account access not active. Your local list is unchanged.")
                     self.manage_sync_account()
@@ -4232,6 +4234,68 @@ class TodoTimerApp:
         self.account_request_running = True
         self.status_var.set("Checking account access...")
         self.run_in_background(dialog.action, finished)
+
+    def sync_now(self) -> None:
+        """Exchange only an opted-in test library, keeping HTTP work outside Tk."""
+        if self.account_request_running:
+            self.status_var.set("An account request is already running.")
+            return
+        store = self.store
+        if not isinstance(store, SQLiteStore):
+            messagebox.showinfo(APP_TITLE, "Test sync needs a new, empty local list. "
+                                "Text files cannot be synced.", parent=self.root)
+            return
+        account = self.sync_account
+        if account is None or account.status != "active":
+            self.manage_sync_account()
+            return
+        connect = not store.sync_connected
+        if connect:
+            if store.items or store.backup_journal:
+                messagebox.showinfo(APP_TITLE, "Only empty test lists can connect. "
+                                    "Choose File > New local list first.", parent=self.root)
+                return
+            if not messagebox.askyesno(
+                APP_TITLE, f"Connect this empty test list to {account.email}?\n\n{store.path}\n\n"
+                "This downloads the account's test tasks. Future Sync now requests send task text "
+                "(including notes and tags), dates, archived tasks, stopped timers and time adjustments."
+                "\n\nUse disposable data only. Deletion and conflict merging are not available yet.",
+                default="no", parent=self.root,
+            ):
+                return
+        try:
+            client = AccountClient.from_environment()
+            if client is None:
+                return
+            request = prepare_sync(store, client, account, connect=connect)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            messagebox.showerror(APP_TITLE, str(exc), parent=self.root)
+            return
+
+        def finished(result):
+            self.account_request_running = False
+            if self.store is not store:
+                self.status_var.set("List changed. Retry sync when you reopen the test list.")
+                return
+            if isinstance(result, Exception):
+                self.status_var.set("Sync failed. Local work is saved.")
+                message = str(result) if isinstance(result, AccountError) else "Sync service unavailable."
+                messagebox.showerror(APP_TITLE, message, parent=self.root)
+                return
+            try:
+                sent, received = apply_sync(store, request, result)
+            except (ValueError, OSError, OverflowError, sqlite3.Error) as exc:
+                self.status_var.set("Sync paused. Local work is saved.")
+                messagebox.showerror(APP_TITLE, f"Could not apply sync. {exc}", parent=self.root)
+                return
+            self.refresh_tree()
+            self.update_connection_status()
+            pending = " More changes pending." if store.sync_pending else ""
+            self.status_var.set(f"Test sync: sent {sent}, received {received}.{pending}")
+
+        self.account_request_running = True
+        self.status_var.set("Syncing test list...")
+        self.run_in_background(partial(client.sync, account, request.batch), finished)
 
     def configure_openai_key(self) -> None:
         dialog = OpenAIKeyDialog(self.root, self.config.openai_api_key)
@@ -4478,6 +4542,10 @@ class TodoTimerApp:
     def delete_selected(self) -> None:
         item = self.selected_item()
         if item is None or self.legacy_file_blocked():
+            return
+        if isinstance(self.store, SQLiteStore) and self.store.sync_connected:
+            messagebox.showinfo(APP_TITLE, "Deletion is not available for test sync lists yet. "
+                                "You can complete and archive this task.", parent=self.root)
             return
         if not messagebox.askyesno(
             APP_TITLE,
@@ -5150,6 +5218,11 @@ class TodoTimerApp:
                 self.todo_status_var.set("! Local list: backup failed")
                 self.todo_status_tooltip.set_text(f"{path}\nBackup failed: {self.store.backup_error}")
                 self.todo_status_label.configure(foreground="#8a6d00")
+            elif ready and self.store.sync_connected:
+                pending = self.store.sync_pending
+                self.todo_status_var.set("Test sync: changes pending" if pending else "Test sync: saved locally")
+                self.todo_status_tooltip.set_text(f"{path}\nLast manual sync: {self.store.last_sync} UTC")
+                self.todo_status_label.configure(foreground="#8a6d00" if pending else "#526270")
             else:
                 self.todo_status_var.set("✓ Local list" if ready else "! Local list unavailable")
                 self.todo_status_tooltip.set_text(str(path))

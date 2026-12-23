@@ -15,6 +15,7 @@ from todo_account import Account, AccountError
 from todo_core import TodoStore, format_timestamp
 from todo_library import SQLiteStore, open_library
 from todo_report import report_tasks_in_range
+from todo_sync_protocol import exchange
 
 App = run_path(str(Path(__file__).resolve().parents[1] / "todo_timer.pyw"))["TodoTimerApp"]
 
@@ -56,6 +57,72 @@ class DesktopFixture(unittest.TestCase):
 
 
 class AccountDesktopTest(DesktopFixture):
+    def test_manual_sync_requires_consent_and_keeps_a_failed_push_pending(self):
+        app = self.app
+        app.open_sqlite(self.folder / "pilot.sqlite3", action="new")
+        app.sync_account = Account("tester@example.test", "active", "test-token", "tester")
+        client = Mock(service_url="https://test.example")
+        history = []
+        client.sync.side_effect = lambda account, batch: exchange(history, batch)
+        with patch("todo_account.AccountClient.from_environment", return_value=client), \
+                patch.object(app, "run_in_background") as run, \
+                patch("tkinter.messagebox.askyesno", side_effect=[False, True]) as prompt:
+            app.sync_now()
+            run.assert_not_called()
+            self.assertFalse(app.store.sync_connected)
+            app.sync_now()
+            self.assertTrue(app.account_request_running)
+            client.sync.assert_not_called()
+            work, done = run.call_args.args
+            done(work())
+            self.assertTrue(app.store.sync_connected)
+            self.assertIn("Test sync", app.todo_status_var.get())
+            app.quick_add_var.set("Synthetic tid:example")
+            app.quick_add()
+            app.sync_now()
+            work, done = run.call_args.args
+            with patch("tkinter.messagebox.showerror") as error:
+                done(AccountError("Offline"))
+                error.assert_called_once()
+            app.update_connection_status()
+            self.assertIn("pending", app.todo_status_var.get())
+            self.assertFalse(app.account_request_running)
+            app.sync_now()
+            retry, done = run.call_args.args
+            self.assertEqual(retry.args, work.args)
+            done(retry())
+            self.assertEqual(len(history), 1)
+            self.assertFalse(app.store.sync_pending)
+            self.assertIn("sent 1", app.status_var.get())
+            self.assertEqual(prompt.call_count, 2)
+
+    def test_switching_lists_during_sync_does_not_connect_either_list(self):
+        app = self.app
+        first = self.folder / "first.sqlite3"
+        app.open_sqlite(first, action="new")
+        app.sync_account = Account("tester@example.test", "active", "token", "tester")
+        with patch("todo_account.AccountClient.from_environment", return_value=Mock(service_url="test")), \
+                patch.object(app, "run_in_background") as run, \
+                patch("tkinter.messagebox.askyesno", return_value=True):
+            app.sync_now()
+            app.open_sqlite(self.folder / "other.sqlite3", action="new")
+            run.call_args.args[1]({"cursor": 0, "batches": []})
+        self.assertFalse(app.store.sync_connected)
+        self.assertFalse(open_library(first).sync_connected)
+        self.assertFalse(app.account_request_running)
+
+    def test_manual_sync_never_sends_text_or_existing_local_tasks(self):
+        app = self.app
+        app.sync_account = Account("tester@example.test", "active", "token", "tester")
+        with patch.object(app, "run_in_background") as run, patch("tkinter.messagebox.showinfo") as info:
+            app.sync_now()
+            app.open_sqlite(self.folder / "existing.sqlite3", action="new")
+            app.quick_add_var.set("Do not upload tid:private")
+            app.quick_add()
+            app.sync_now()
+            run.assert_not_called()
+            self.assertEqual(info.call_count, 2)
+
     def test_sign_in_activate_and_sign_out_leave_no_saved_credentials(self):
         app = self.app
         app.open_sqlite(self.folder / "local.sqlite3", action="new")
@@ -444,6 +511,7 @@ class SQLiteDesktopTest(DesktopFixture):
         shadow = app.todo_shadow.shadow_path_for(todo)
         before = [path.read_bytes() for path in (todo, archive, shadow)]
         with patch("tkinter.filedialog.asksaveasfilename", side_effect=AssertionError), \
+                patch.object(App, "_current_idle_seconds", return_value=0), \
                 patch.object(app.root, "wait_window", lambda dialog: dialog.finish("upgrade")), \
                 patch("tkinter.messagebox.askyesno", return_value=True) as recovery:
             app = self.restart()
