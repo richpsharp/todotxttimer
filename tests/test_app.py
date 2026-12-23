@@ -162,15 +162,16 @@ class AppTest(unittest.TestCase):
                     return Mock(stdout=str(repo))
                 if args == ["branch", "--show-current"]:
                     return Mock(stdout=branch)
-                return Mock(stdout="ok")
+                if args[0] == "for-each-ref":
+                    return Mock(stdout=f"{branch} abc")
+                self.fail(f"Unexpected Git command: {args}")
 
             with self.subTest(repo=repo, branch=branch):
                 git = Mock(side_effect=run_git)
                 check = self.app._check_for_updates_in_background
-                with patch.dict(check.__globals__, run_git_command=git):
-                    result = check()
+                with patch.dict(check.__globals__, run_git_command=git), self.assertRaises(RuntimeError):
+                    check(manual=False)
                 self.assertFalse(any(c.args[1][0] == "fetch" for c in git.call_args_list))
-                self.assertTrue(result.error_message)
 
     def test_report_copy_uses_edited_text(self) -> None:
         dialog = Mock(spec=ui["ReportResultDialog"])
@@ -326,20 +327,11 @@ class AppTest(unittest.TestCase):
             for detail in ("Before -> After", "Added: New", "Removed: Gone"):
                 self.assertIn(detail, message)
 
-    def test_update_offers_only_a_fast_forward(self) -> None:
-        self.app.repo_path = Path(__file__).resolve().parent
-        check = self.app._check_for_updates_in_background
-        for base, revision, error in (
-            ("local", "remote", False),
-            ("remote", "", False),
-            ("diverged", "", True),
-        ):
-            with self.subTest(base=base):
-                git = Mock(side_effect=[
-                    Mock(stdout=str(self.app.repo_path)), Mock(stdout="main"),
-                    Mock(), Mock(stdout="local"), Mock(stdout="remote"), Mock(stdout=base),
-                ])
-                with patch.dict(check.__globals__, run_git_command=git):
-                    result = check()
-                self.assertEqual(result.revision, revision)
-                self.assertEqual(bool(result.error_message), error)
+    def test_disabling_startup_checks_still_allows_manual_checks(self) -> None:
+        self.app.config.check_updates_on_startup = False
+        self.app.update_check_running = False
+        self.app.run_in_background = Mock()
+        self.app.check_for_updates(manual=False)
+        self.app.run_in_background.assert_not_called()
+        self.app.check_for_updates()
+        self.app.run_in_background.assert_called_once()

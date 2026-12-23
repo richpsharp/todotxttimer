@@ -1,22 +1,26 @@
 from __future__ import annotations
 
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 import json
 import math
 import os
 from pathlib import Path
 from queue import Empty, SimpleQueue
+import re
 import subprocess
 import sys
 import threading
 import tkinter as tk
 from tkinter import font as tkfont
 from tkinter import filedialog, messagebox, simpledialog, ttk
+from urllib.parse import urlsplit
+import uuid
 import webbrowser
 
 from todo_core import (
+    AppConfig,
     ConfigStore,
     TodoFileChange,
     TodoFileShadow,
@@ -42,9 +46,6 @@ APP_TITLE = "TodoTimerTXT"
 DEFAULT_IDLE_TIMEOUT_MINUTES = 10
 DEFAULT_CHECK_IN_INTERVAL_MINUTES = 0
 ACTIVE_WITHOUT_TIMER_SECONDS = 60
-UPDATE_REMOTE = "origin"
-UPDATE_BRANCH = "main"
-UPDATE_REMOTE_REF = f"{UPDATE_REMOTE}/{UPDATE_BRANCH}"
 EXTERNAL_TODO_CHECK_SECONDS = 60
 TREE_COLUMN_LABELS = {
     "projects": "+ Tags",
@@ -293,9 +294,58 @@ class ToolTip:
 
 
 @dataclass(frozen=True, slots=True)
+class UpdateSource:
+    repository: str
+    branch: str
+
+    @classmethod
+    def parse(cls, repository: str, branch: str) -> UpdateSource:
+        """Validate settings before using them as Git arguments or saving them.
+
+        Args:
+            repository: Git remote name, GitHub owner/repo or GitHub HTTPS URL.
+            branch: Short branch name, possibly containing slashes.
+
+        Raises:
+            ValueError: If either input is not a supported literal name.
+        """
+        repository = repository.strip()
+        if "/" in repository:
+            repository = repository.removeprefix("https://github.com/").removesuffix("/")
+            repository = repository.removesuffix(".git")
+            valid = re.fullmatch(r"\w[\w-]*/\w[\w.-]*", repository, re.ASCII)
+        else:
+            valid = re.fullmatch(r"\w[\w.-]*", repository, re.ASCII)
+        if not valid or ".." in repository or repository.endswith((".", ".lock")):
+            raise ValueError("Enter a Git remote name or a GitHub owner/repository.")
+        branch = branch.strip()
+        if (
+            not re.fullmatch(r"\w[\w./-]*", branch)
+            or branch == "HEAD"
+            or branch.startswith("refs/")
+            or ".." in branch
+            or any(not part or part.startswith(".") or part.endswith((".", ".lock"))
+                   for part in branch.split("/"))
+        ):
+            raise ValueError("Enter a branch name such as main or feature/example.")
+        return cls(repository, branch)
+
+    @property
+    def local_branch(self) -> str:
+        # Never fast-forward origin's main to a fork's main.
+        if self.repository == "origin":
+            return self.branch
+        kind = "github" if "/" in self.repository else "remote"
+        return f"updates/{kind}/{self.repository}/{self.branch}"
+
+
+@dataclass(frozen=True, slots=True)
 class UpdateCheckResult:
-    revision: str = ""
-    error_message: str = ""
+    source: UpdateSource
+    repository_label: str
+    current_branch: str
+    local_revision: str
+    revision: str
 
 
 def center_dialog_on_master(dialog: tk.Toplevel, master: tk.Misc) -> None:
@@ -388,6 +438,59 @@ def close_modal_dialog(dialog: tk.Toplevel) -> None:
     except tk.TclError:
         pass
     dialog.destroy()
+
+
+class UpdateSourceDialog(tk.Toplevel):
+    """Edit the update channel without changing the checkout."""
+
+    def __init__(self, master: tk.Misc, config: AppConfig):
+        super().__init__(master)
+        self.title("Update Source")
+        self.transient(master)
+        self.resizable(False, False)
+        self.result: UpdateSource | None = None
+        self.repository = tk.StringVar(self, config.update_repository)
+        self.branch = tk.StringVar(self, config.update_branch)
+        self.startup = tk.BooleanVar(self, config.check_updates_on_startup)
+
+        body = ttk.Frame(self, padding=14)
+        body.grid()
+        ttk.Label(body, text="Repository (remote name or GitHub owner/repo)").grid(
+            sticky="w"
+        )
+        repository = ttk.Entry(body, textvariable=self.repository, width=46)
+        repository.grid(sticky="ew", pady=(3, 10))
+        ttk.Label(body, text="Branch").grid(sticky="w")
+        ttk.Combobox(
+            body, textvariable=self.branch, values=("main", "multiuser"),
+        ).grid(sticky="ew", pady=(3, 10))
+        ttk.Checkbutton(
+            body, text="Check for updates on startup", variable=self.startup,
+        ).grid(sticky="w")
+        buttons = ttk.Frame(body)
+        buttons.grid(sticky="ew", pady=(14, 0))
+        ttk.Button(buttons, text="Defaults", command=self._defaults).pack(side="left")
+        ttk.Button(buttons, text="Save & Check", command=self._save).pack(side="right")
+        ttk.Button(
+            buttons, text="Cancel", command=lambda: close_modal_dialog(self)
+        ).pack(side="right", padx=8)
+        self.bind("<Return>", lambda _: self._save())
+        self.bind("<Escape>", lambda _: close_modal_dialog(self))
+        activate_modal_dialog(self, master, focus_widget=repository)
+
+    def _defaults(self) -> None:
+        defaults = AppConfig()
+        self.repository.set(defaults.update_repository)
+        self.branch.set(defaults.update_branch)
+        self.startup.set(defaults.check_updates_on_startup)
+
+    def _save(self) -> None:
+        try:
+            self.result = UpdateSource.parse(self.repository.get(), self.branch.get())
+        except ValueError as exc:
+            messagebox.showerror(APP_TITLE, str(exc), parent=self)
+            return
+        close_modal_dialog(self)
 
 
 class IdleTimerDialog(tk.Toplevel):
@@ -1949,6 +2052,10 @@ class TodoTimerApp:
             label="Check for Updates...",
             command=self.check_for_updates,
         )
+        help_menu.add_command(
+            label="Update Source...",
+            command=self.configure_update_source,
+        )
         help_menu.add_separator()
         help_menu.add_command(label="About", command=self.show_about)
         menu.add_cascade(label="Help", menu=help_menu)
@@ -2871,7 +2978,36 @@ class TodoTimerApp:
         threading.Thread(target=worker, daemon=True).start()
         self.root.after(150, poll)
 
+    def configure_update_source(self) -> None:
+        """Persist an explicit source choice before checking it in the background."""
+        if self.update_check_running:
+            messagebox.showinfo(APP_TITLE, "An update check is already running.", parent=self.root)
+            return
+        dialog = UpdateSourceDialog(self.root, self.config)
+        # The scheduled startup check can fire while wait_window processes events.
+        self.update_check_running = True
+        try:
+            self.root.wait_window(dialog)
+        finally:
+            self.update_check_running = False
+        if dialog.result is None:
+            return
+        updated = replace(
+            self.config,
+            update_repository=dialog.result.repository,
+            update_branch=dialog.result.branch,
+            check_updates_on_startup=dialog.startup.get(),
+        )
+        try:
+            self.config_store.save(updated)
+        except OSError as exc:
+            messagebox.showerror(APP_TITLE, f"Could not save update source:\n{exc}", parent=self.root)
+            return
+        self.config = updated
+        self.check_for_updates()
+
     def check_for_updates(self, *, manual: bool = True) -> None:
+        """Check the saved source. Only a manual check may offer to switch branches."""
         if self.update_check_running:
             if manual:
                 messagebox.showinfo(
@@ -2881,96 +3017,162 @@ class TodoTimerApp:
                 )
             return
 
+        if not manual and not self.config.check_updates_on_startup:
+            return
         self.update_check_running = True
         if manual:
             self.status_var.set("Checking for updates...")
         self.run_in_background(
-            self._check_for_updates_in_background,
+            lambda: self._check_for_updates_in_background(manual=manual),
             lambda result: self._finish_update_check(result, manual=manual),
         )
 
-    def require_update_checkout(self) -> None:
+    def update_checkout(self, target: str) -> tuple[str, str]:
+        """Return (current branch, local target SHA or empty if absent).
+
+        Args:
+            target: Local branch name without the refs/heads/ prefix.
+
+        Raises:
+            RuntimeError: The app is not at the root of a branch checkout.
+        """
         root = run_git_command(self.repo_path, ["rev-parse", "--show-toplevel"])
         if Path(root.stdout.strip()).resolve() != self.repo_path:
             raise RuntimeError("Updates require the application's own Git checkout.")
-        branch = run_git_command(self.repo_path, ["branch", "--show-current"])
-        if branch.stdout.strip() != UPDATE_BRANCH:
-            raise RuntimeError(f"Updates are available only on the {UPDATE_BRANCH} branch.")
+        current = run_git_command(self.repo_path, ["branch", "--show-current"]).stdout.strip()
+        if not current:
+            raise RuntimeError("Updates require a checked-out branch, not a detached HEAD.")
+        refs = run_git_command(self.repo_path, [
+            "for-each-ref", "--format=%(refname:lstrip=2) %(objectname)", "refs/heads",
+        ])
+        branches = dict(line.split() for line in refs.stdout.splitlines())
+        return current, branches.get(target, "")
 
-    def _check_for_updates_in_background(self) -> UpdateCheckResult:
+    def _check_for_updates_in_background(self, *, manual: bool) -> UpdateCheckResult:
+        """Fetch one branch without changing the worktree, Git remotes or FETCH_HEAD.
+
+        Returns:
+            A snapshot of the checkout and the exact commit to offer, or an
+            empty revision when the selected branch is already up to date.
+        """
+        source = UpdateSource.parse(self.config.update_repository, self.config.update_branch)
+        target = source.local_branch
+        current, local = self.update_checkout(target)
+        if current != target and not manual:
+            raise RuntimeError("Use Help > Check for Updates to switch branches.")
+
+        repository = source.repository
+        if "/" in repository:
+            repository = f"https://github.com/{repository}.git"
+            label = repository
+        else:
+            # Only pass a remote name to fetch if it really is configured.
+            url = run_git_command(self.repo_path, ["remote", "get-url", "--", repository])
+            address = url.stdout.strip()
+            if "://" in address:
+                parsed = urlsplit(address)
+                address = f"{parsed.hostname}{parsed.path}"
+            else:
+                address = address.rsplit("@", 1)[-1]
+            label = f"{repository} ({address})"
+
+        # Isolate concurrent checks from other fetches, including another app instance.
+        ref = f"refs/todotimertxt/check-{uuid.uuid4().hex}"
         try:
-            self.require_update_checkout()
-            run_git_command(self.repo_path, ["fetch", UPDATE_REMOTE, UPDATE_BRANCH])
-            local_main = run_git_command(
-                self.repo_path,
-                ["rev-parse", UPDATE_BRANCH],
-            ).stdout.strip()
-            remote_main = run_git_command(
-                self.repo_path,
-                ["rev-parse", UPDATE_REMOTE_REF],
-            ).stdout.strip()
-            if local_main == remote_main:
-                return UpdateCheckResult()
-
-            merge_base = run_git_command(
-                self.repo_path,
-                ["merge-base", UPDATE_BRANCH, UPDATE_REMOTE_REF],
-            ).stdout.strip()
-            if merge_base == remote_main:
-                return UpdateCheckResult()
-            if merge_base != local_main:
-                raise RuntimeError(
-                    "Local main has diverged from origin/main, so "
-                    "TodoTimerTXT cannot update automatically."
-                )
+            run_git_command(self.repo_path, [
+                "fetch", "--no-write-fetch-head", "--no-tags", "--no-prune",
+                "--no-recurse-submodules", "--refmap=", "--", repository,
+                f"refs/heads/{source.branch}:{ref}",
+            ])
         except RuntimeError as exc:
-            return UpdateCheckResult(error_message=str(exc))
-
-        return UpdateCheckResult(revision=remote_main)
+            # Git's transport diagnostics can contain the remote's credentials.
+            raise RuntimeError(
+                f"Could not fetch {source.branch} from {label}.\n"
+                "Check the repository, branch, connection and Git access."
+            ) from exc
+        try:
+            revision = run_git_command(
+                self.repo_path, ["rev-parse", "--verify", f"{ref}^{{commit}}"]
+            ).stdout.strip()
+        finally:
+            run_git_command(self.repo_path, ["update-ref", "-d", ref])
+        if local == revision and current == target:
+            revision = ""
+        elif local != revision:
+            base = run_git_command(
+                self.repo_path, ["merge-base", local or "HEAD", revision]
+            ).stdout.strip()
+            if local and base != local:
+                if base == revision and current == target:
+                    revision = ""
+                else:
+                    raise RuntimeError(
+                        f"Local {target} cannot fast-forward to {label} / {source.branch}. "
+                        "Your local commits have been left intact."
+                    )
+        if revision:
+            try:
+                run_git_command(self.repo_path, ["cat-file", "-e", f"{revision}:todo_timer.pyw"])
+            except RuntimeError as exc:
+                raise RuntimeError(
+                    f"No todo_timer.pyw found on {label} / {source.branch}."
+                ) from exc
+        return UpdateCheckResult(source, label, current, local, revision)
 
     def _finish_update_check(
         self, result: UpdateCheckResult | Exception, *, manual: bool
     ) -> None:
         self.update_check_running = False
         if isinstance(result, Exception):
-            result = UpdateCheckResult(error_message=str(result))
-        if result.error_message:
             if not manual:
                 return
             self.status_var.set("Could not check for updates.")
             messagebox.showerror(
                 APP_TITLE,
-                f"Could not check for updates:\n\n{result.error_message}",
+                f"Could not check for updates:\n\n{result}",
                 parent=self.root,
             )
             return
 
+        source = result.source
+        details = f"Repository: {result.repository_label}\nBranch: {source.branch}"
         if not result.revision:
             if manual:
                 self.status_var.set("TodoTimerTXT is up to date.")
                 messagebox.showinfo(
                     APP_TITLE,
-                    "TodoTimerTXT is up to date.",
+                    f"TodoTimerTXT is up to date.\n\n{details}",
                     parent=self.root,
                 )
             return
 
         self.status_var.set("Update available.")
+        action = "Install this update"
+        warning = "Only run code from a source you trust."
+        if result.current_branch != source.local_branch:
+            action = f"Switch from {result.current_branch} to {source.local_branch}"
+            warning += "\nOlder versions may require Git to switch back."
         if messagebox.askyesno(
             APP_TITLE,
-            "A new TodoTimerTXT version is available.\n\n"
-            "Update now? TodoTimerTXT will restart after the update.",
+            f"{details}\nCommit: {result.revision}\n\n"
+            f"{action} and restart TodoTimerTXT?\n\n{warning}",
             parent=self.root,
+            default=messagebox.NO,
         ):
-            self.install_update(result.revision)
+            self.install_update(result)
+        else:
+            self.status_var.set("Update canceled. Checkout unchanged.")
 
-    def install_update(self, revision: str) -> None:
+    def install_update(self, result: UpdateCheckResult) -> None:
+        """Switch or fast-forward to the confirmed commit, then restart the app."""
         try:
             if self.store.has_unsaved_changes or self.quick_add_var.get().strip():
                 raise RuntimeError("Finish your pending task edits before updating.")
             if self.report_running:
                 raise RuntimeError("Wait for the current report before updating.")
-            self.require_update_checkout()
+            target = result.source.local_branch
+            if self.update_checkout(target) != (result.current_branch, result.local_revision):
+                raise RuntimeError("The checkout changed. Check for updates again.")
             tracked_changes = run_git_command(
                 self.repo_path,
                 ["status", "--porcelain", "--untracked-files=no"],
@@ -2988,7 +3190,17 @@ class TodoTimerApp:
 
             self.status_var.set("Updating TodoTimerTXT...")
             self.root.update_idletasks()
-            run_git_command(self.repo_path, ["merge", "--ff-only", revision])
+            if result.current_branch != target:
+                switch = ["switch", "--no-overwrite-ignore", "--no-guess"]
+                if result.local_revision:
+                    switch.append(target)
+                else:
+                    switch.extend(["--no-track", "-c", target, result.revision])
+                run_git_command(self.repo_path, switch)
+            if result.local_revision and result.local_revision != result.revision:
+                run_git_command(self.repo_path, [
+                    "merge", "--ff-only", "--no-overwrite-ignore", result.revision,
+                ])
         except RuntimeError as exc:
             self.status_var.set("Update failed.")
             messagebox.showerror(

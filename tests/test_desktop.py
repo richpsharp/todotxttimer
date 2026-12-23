@@ -54,6 +54,42 @@ class DesktopTest(unittest.TestCase):
     def test_first_active_session_is_not_marked_unstarted(self):
         self.assertEqual(self.app.tree.set("proposal", "lastworked"), "Running")
 
+    def test_update_source_menu_remembers_only_confirmed_changes(self):
+        app = self.app
+        menu = app.root.nametowidget(str(app.root.cget("menu")))
+        help_menu = app.root.nametowidget(str(menu.entrycget("Help", "menu")))
+        app.check_for_updates = Mock()
+
+        def edit(dialog):
+            App.check_for_updates(app, manual=False)
+            self.assertTrue(app.update_check_running)
+            dialog.repository.set("https://github.com/example/todotxttimer.git")
+            dialog.branch.set("multiuser")
+            dialog.startup.set(False)
+            dialog._save()
+
+        with patch.object(app.root, "wait_window", side_effect=edit), \
+                patch.object(app, "run_in_background") as background:
+            help_menu.invoke("Update Source...")
+        background.assert_not_called()
+        app.check_for_updates.assert_called_once_with()
+        saved = app.config_store.load()
+        self.assertEqual(saved.update_repository, "example/todotxttimer")
+        self.assertEqual(saved.update_branch, "multiuser")
+        self.assertFalse(saved.check_updates_on_startup)
+
+        def cancel(dialog):
+            self.assertEqual(dialog.branch.get(), "multiuser")
+            dialog._defaults()
+            self.assertEqual(dialog.repository.get(), "origin")
+            self.assertEqual(dialog.branch.get(), "main")
+            dialog.destroy()
+
+        with patch.object(app.root, "wait_window", side_effect=cancel):
+            app.configure_update_source()
+        app.check_for_updates.assert_called_once()
+        self.assertEqual(app.config_store.load(), saved)
+
     def test_completion_selects_next_then_previous_visible_task(self):
         app = self.app
         app.toggle_complete_selected()
