@@ -59,11 +59,29 @@ See [desktop recovery](docs/migration.md#desktop-pilot-step-5).
 2. Press **Ctrl+N** to focus the entry and **Ctrl+Enter** to add a task. Use **Cmd** on macOS. **Add & start** switches the timer to the new task.
 3. Press **Ctrl+F** to focus **Match**. For example, `report +client !draft` matches tasks containing “report” with the `+client` tag, excluding “draft”. Press **Down** to focus the results or **Esc** to clear the filter. If a new task falls outside the filter, use **Show task** to reveal it.
 4. Right-click a row, press **Shift+F10**, or open **Task** to edit, append notes, adjust time, or copy a todo.txt line. **View → Show shortcuts** displays the keyboard reference for this session.
-5. Press **X** to complete or reopen a task. When completed tasks are hidden, selection moves to the next visible task, or the previous one at the end of the list. Use **File → Archive completed tasks** to move completed tasks to a separate archive file.
+5. Press **X** to complete or reopen a task. When completed tasks are hidden, selection moves to the next visible task, or the previous one at the end of the list. Use **File → Archive completed tasks** to move completed tasks to the archive.
 
 **Undo** appears immediately after a deletion. It restores the task in file order with its recorded time. If the timer was running, it stays stopped. Use Undo before another operation replaces the status message.
 
 The [Santa hat and snow](docs/christmas-accents.png) appear in December by default. Use **View → Christmas accents** to turn them off in December or keep them on year-round by enabling them in another month. Toggle again in the same month to restore the December schedule.
+
+### Due dates and private tags
+
+In a **local list**, select a task and press **F2**. Enter a **Due** date
+as `YYYY-MM-DD`, choose **Today**, or use **Clear** to remove it. Save the
+task. Open tasks show `!` before an overdue date and **Today** on the day
+it is due. Completed tasks retain the date without a warning. Click the
+**Due** heading for earliest first, latest first, then the default order.
+Tasks without a deadline sort last in both directions.
+
+Project tags are private to each list. `+Work` and `+work` refer to the
+same tag in one list. Using that name in another list does not connect the
+two or share any tasks.
+
+Text lists keep their existing format. A literal `due:2027-03-01` in a
+description is still ordinary text. Copying or exporting a task as text
+preserves its tag labels but not the private IDs or Due field. Use a local
+list backup to preserve those.
 
 ## Time a task
 

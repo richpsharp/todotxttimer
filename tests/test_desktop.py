@@ -59,6 +59,106 @@ class SQLiteDesktopTest(DesktopFixture):
         super().setUp()
         self.database = self.folder / "library.sqlite3"
 
+    def test_edit_due_date_validates_saves_and_clears_it(self):
+        app = self.app
+        app.open_sqlite(self.database, action="new")
+        app.quick_add_var.set("Proposal +work tid:task")
+        app.quick_add()
+
+        def set_deadline(dialog):
+            dialog.due_var.set("2027-02-29")
+            with patch("tkinter.messagebox.showerror") as error:
+                dialog._on_save()
+            self.assertIn("YYYY-MM-DD", error.call_args.args[1])
+            self.assertIsNone(dialog.result)
+            dialog.due_var.set("2028-02-29")
+            dialog._on_save()
+
+        with patch.object(app.root, "wait_window", set_deadline):
+            app.edit_selected()
+        app = self.restart()
+        self.assertEqual(app.store.get_by_id("task").due_date, "2028-02-29")
+        app.tree.selection_set("task")
+
+        def clear_deadline(dialog):
+            self.assertEqual(dialog.due_var.get(), "2028-02-29")
+            dialog.due_var.set("")
+            dialog._on_save()
+
+        with patch.object(app.root, "wait_window", clear_deadline):
+            app.edit_selected()
+        app.reload_file()
+        self.assertIsNone(app.store.get_by_id("task").due_date)
+        self.assertEqual(app.tree.set("task", "due"), "")
+
+    def test_due_sort_keeps_blanks_last_in_both_directions_and_survives_restart(self):
+        app = self.app
+        app.open_sqlite(self.database, action="new")
+        for tid, due in (("new", "2027-01-01"), ("none", None), ("old", "2026-12-31"),
+                         ("late", "2027-11-15")):
+            app.store.add_from_text(f"Task tid:{tid}")
+            app.store.update_item(tid, due_date=due)
+        app.store.save()
+        app.tree.column("due", width=185)
+        app.on_tree_heading_clicked("due")
+        self.assertEqual(app.tree.get_children(), ("old", "new", "late", "none"))
+        app.on_tree_heading_clicked("due")
+        app = self.restart()
+        self.assertEqual(app.tree.get_children(), ("late", "new", "old", "none"))
+        self.assertEqual(app.tree.heading("due", "text"), "Due ↓")
+        self.assertEqual(app.tree.column("due", "width"), 185)
+        app.on_tree_heading_clicked("due")
+        self.assertEqual(app.tree.heading("due", "text"), "Due")
+
+    def test_due_cells_use_local_days_and_completed_rows_never_warn(self):
+        app = self.app
+        app.open_sqlite(self.database, action="new")
+        today = date.today()
+        for tid, offset in (("late", -1), ("done", -1), ("today", 0), ("next", 1)):
+            app.store.add_from_text(f"Task tid:{tid}")
+            app.store.update_item(tid, due_date=(today + timedelta(days=offset)).isoformat(),
+                                  completed=tid == "done")
+        app.store.save()
+        app.show_completed_var.set(True)
+        app.refresh_tree()
+        yesterday = (today - timedelta(days=1)).isoformat()
+        self.assertEqual(app.tree.set("late", "due"), f"! {yesterday}")
+        self.assertEqual(app.tree.set("done", "due"), yesterday)
+        self.assertEqual(app.tree.set("today", "due"), "Today")
+        self.assertEqual(app.tree.set("next", "due"), (today + timedelta(days=1)).isoformat())
+
+    def test_due_heading_is_local_only_and_does_not_shift_text_heading_clicks(self):
+        app = self.app
+        app.open_sqlite(self.database, action="new")
+        app.quick_add_var.set("Example tid:example")
+        app.quick_add()
+        app.root.geometry("920x560")
+        app.root.deiconify()
+        app.root.update()
+        self.assertGreaterEqual(app.tree.column("task", "width"), 140)
+        self.assertIn("due", app.tree["displaycolumns"])
+        x, y, width, _ = app.tree.bbox("example", "due")
+        event = Mock(widget=app.tree, x=x + width // 2, y=y // 2)
+        app.on_tree_button_release(event)
+        self.assertEqual(app.column_sort_column, "due")
+        todo = self.folder / "work.txt"
+        todo.write_text("Legacy due:2027-02-01 tid:legacy\n", encoding="utf-8")
+        app.open_file(str(todo))
+        app.root.update_idletasks()
+        self.assertNotIn("due", app.tree["displaycolumns"])
+        self.assertEqual(app.tree.set("legacy", "task"), "Legacy due:2027-02-01")
+        x, y, width, _ = app.tree.bbox("legacy", "lastworked")
+        app.on_tree_button_release(Mock(widget=app.tree, x=x + width // 2, y=y // 2))
+        self.assertEqual(app.column_sort_column, "lastworked")
+        app.tree.selection_set("legacy")
+
+        def check_text_editor(dialog):
+            self.assertIsNone(dialog.due_var)
+            dialog.destroy()
+
+        with patch.object(app.root, "wait_window", check_text_editor):
+            app.edit_selected()
+
     def test_new_library_works_without_text_files_and_remembers_view(self):
         app = self.app
         with patch("tkinter.filedialog.asksaveasfilename", return_value=str(self.database)):
