@@ -9,7 +9,7 @@ from tkinter import font as tkfont
 import unittest
 from unittest.mock import Mock, patch
 
-from todo_core import format_timestamp
+from todo_core import TodoStore, format_timestamp
 
 App = run_path(str(Path(__file__).resolve().parents[1] / "todo_timer.pyw"))["TodoTimerApp"]
 
@@ -53,6 +53,183 @@ class DesktopTest(unittest.TestCase):
 
     def test_first_active_session_is_not_marked_unstarted(self):
         self.assertEqual(self.app.tree.set("proposal", "lastworked"), "Running")
+
+    def test_marked_startup_never_loads_or_recovers_the_old_list(self):
+        app = self.app
+        path = app.store.path
+        marker = path.with_name("todo.txt.migrated.json")
+        marker.write_text("{", encoding="utf-8")
+        shadow = app.todo_shadow.shadow_path_for(path)
+        shadow.write_text("Keep prior baseline", encoding="utf-8")
+        before = app.config_store.path.read_bytes()
+        with patch("tkinter.Tk", return_value=app.root), patch.object(app.root, "after"), \
+                patch.object(App, "_style_windows_table"), \
+                patch("tkinter.messagebox.showwarning") as warning, \
+                patch.object(App, "recover_left_running_timer") as recovery:
+            restarted = App()
+            restarted.finish_startup_after_window_is_visible(True)
+            restarted.save_close_state()
+        warning.assert_called_once()
+        self.assertIn(marker.name, warning.call_args.args[1])
+        recovery.assert_not_called()
+        self.assertIsNone(restarted.store.path)
+        self.assertFalse(restarted.store.items)
+        self.assertEqual(app.config_store.path.read_bytes(), before)
+        self.assertEqual(shadow.read_text(encoding="utf-8"), "Keep prior baseline")
+        self.assertIn("protected", restarted.todo_status_var.get())
+
+    def test_mid_session_marker_preserves_timer_and_pending_edit_for_recovery(self):
+        app = self.app
+        path = app.store.path
+        before = path.read_bytes()
+        shadow = app.todo_shadow.shadow_path_for(path)
+        baseline = shadow.read_bytes()
+        app.store.add_from_text("Unsaved tid:new")
+        marker = path.with_name("todo.txt.migrated.json")
+        marker.touch()
+        app.next_external_todo_check_at = datetime.min
+        with patch("tkinter.messagebox.askyesno", return_value=False) as offer:
+            app.check_for_external_todo_changes_if_due()
+            app.check_for_external_todo_changes_if_due()
+            app.toggle_timer_selected()
+        offer.assert_called_once()
+        self.assertFalse(app.store.running_items())
+        self.assertTrue(app.todo_save_pending)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(shadow.read_bytes(), baseline)
+        with patch("tkinter.messagebox.askyesnocancel", return_value=None):
+            self.assertFalse(app.confirm_pending_edits())
+        with patch("tkinter.filedialog.asksaveasfilename", return_value=str(path)), \
+                patch("tkinter.messagebox.showerror") as error:
+            app.save_file()
+        error.assert_called_once()
+        self.assertTrue(app.todo_save_pending)
+        recovery = self.folder / "recovered.txt"
+        with patch("tkinter.filedialog.asksaveasfilename", return_value=str(recovery)):
+            app.save_file()
+        self.assertTrue(app.confirm_pending_edits())
+        copy = TodoStore()
+        copy.load(recovery)
+        self.assertEqual(copy.get_by_id("new").description, "Unsaved")
+        self.assertGreaterEqual(copy.get_by_id("proposal").time_spent_seconds, 2700)
+        self.assertFalse(copy.running_items())
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(shadow.read_bytes(), baseline)
+        self.assertEqual(app.store.path, path)
+        other = self.folder / "other.txt"
+        other.write_text("Unmarked\n", encoding="utf-8")
+        app.open_file(str(other))
+        app.quick_add_var.set("Normal")
+        app.quick_add()
+        self.assertIn("Normal", other.read_text(encoding="utf-8"))
+        self.assertFalse((self.folder / "other.txt.migrated.json").exists())
+
+    def test_marker_before_timer_switch_does_not_start_selected_task(self):
+        app = self.app
+        path = app.store.path
+        before = path.read_bytes()
+        path.with_name("todo.txt.migrated.json").touch()
+        with patch("tkinter.messagebox.askyesno", return_value=False) as offer:
+            app.toggle_timer_selected()
+            app.increase_priority()
+            app.toggle_complete_selected()
+            app.quick_add_var.set("Pending draft")
+            app.quick_add(start=True)
+        offer.assert_called_once()
+        self.assertEqual(path.read_bytes(), before)
+        self.assertFalse(app.store.running_items())
+        self.assertEqual(app.store.get_by_id("meeting").priority, "B")
+        self.assertFalse(app.store.get_by_id("meeting").completed)
+        self.assertEqual(app.quick_add_var.get(), "Pending draft")
+
+    def test_close_before_next_poll_preserves_time_until_user_decides(self):
+        app = self.app
+        path = app.store.path
+        before = path.read_bytes()
+        path.with_name("todo.txt.migrated.json").touch()
+        with patch.object(app.root, "destroy") as close, \
+                patch("tkinter.messagebox.askyesno", return_value=False) as offer, \
+                patch("tkinter.messagebox.askyesnocancel", return_value=False) as discard:
+            app.on_close()
+            offer.assert_called_once()
+            discard.assert_not_called()
+            close.assert_not_called()
+            self.assertTrue(app.todo_save_pending)
+            self.assertFalse(app.store.running_items())
+            app.on_close()
+            discard.assert_called_once()
+            close.assert_called_once()
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_switch_before_next_poll_can_be_canceled_for_recovery(self):
+        app = self.app
+        path = app.store.path
+        path.with_name("todo.txt.migrated.json").touch()
+        other = self.folder / "other.txt"
+        other.write_text("Unrelated\n", encoding="utf-8")
+        with patch("tkinter.messagebox.askyesno", return_value=True), \
+                patch("tkinter.filedialog.asksaveasfilename", return_value=""):
+            app.open_file(str(other))
+        self.assertTrue(app.todo_save_pending)
+        self.assertEqual(app.store.path, path)
+        self.assertEqual(app.config.last_file, str(path))
+        self.assertFalse(app.store.running_items())
+
+    def test_marker_arriving_in_editor_offers_recovery_with_the_edit(self):
+        app = self.app
+        path = app.store.path
+        before = path.read_bytes()
+        marker = path.with_name("todo.txt.migrated.json")
+        recovery = self.folder / "recovered.txt"
+        dialog = Mock(result={"description": "Updated meeting"})
+        with patch.dict(App.edit_selected.__globals__, TaskDialog=Mock(return_value=dialog)), \
+                patch.object(app.root, "wait_window", side_effect=lambda _: marker.touch()), \
+                patch("tkinter.messagebox.askyesno", return_value=True) as offer, \
+                patch("tkinter.filedialog.asksaveasfilename", return_value=str(recovery)):
+            app.edit_selected()
+        offer.assert_called_once()
+        self.assertEqual(path.read_bytes(), before)
+        self.assertIn("Updated meeting", recovery.read_text(encoding="utf-8"))
+        self.assertFalse(app.todo_save_pending)
+
+    def test_marker_appearing_in_archive_confirmation_prevents_both_writes(self):
+        app = self.app
+        path = app.store.path
+        before = path.read_bytes()
+        archive = self.folder / "done.txt"
+        archive.write_text("Previous\n", encoding="utf-8")
+        app.set_archive_file(str(archive))
+        app.store.get_by_id("meeting").completed = True
+
+        def confirm(*args, **kwargs):
+            archive.with_name("done.txt.migrated.json").touch()
+            return True
+
+        with patch("tkinter.messagebox.askyesno", side_effect=confirm), \
+                patch("tkinter.messagebox.showwarning") as warning:
+            app.archive_completed_tasks()
+        warning.assert_called_once()
+        self.assertEqual(archive.read_text(encoding="utf-8"), "Previous\n")
+        self.assertEqual(path.read_bytes(), before)
+        self.assertTrue(app.store.get_by_id("meeting").completed)
+        self.assertFalse(app.migration_blocked)
+
+    def test_list_migrating_in_archive_chooser_does_not_create_an_archive(self):
+        app = self.app
+        path = app.store.path
+        archive = self.folder / "new.txt"
+        app.store.get_by_id("meeting").completed = True
+
+        def choose(**kwargs):
+            path.with_name("todo.txt.migrated.json").touch()
+            return str(archive)
+
+        with patch("tkinter.filedialog.asksaveasfilename", side_effect=choose), \
+                patch("tkinter.messagebox.askyesno", return_value=False) as offer:
+            app.archive_completed_tasks()
+        offer.assert_called_once()
+        self.assertFalse(archive.exists())
+        self.assertTrue(app.migration_blocked)
 
     def test_update_source_menu_remembers_only_confirmed_changes(self):
         app = self.app

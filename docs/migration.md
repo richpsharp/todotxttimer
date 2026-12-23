@@ -2,6 +2,34 @@
 
 [Design overview](architecture.md) | [Release checkpoints](implementation-roadmap.md)
 
+## What works now (step 2)
+
+The desktop app still uses text files. It checks for the companion marker
+before opening a list, during the regular 60-second external-change check,
+before changing timers and before writing. It checks both files when
+archiving. The marker's presence is enough: no contents are interpreted.
+If the filesystem cannot confirm the marker is absent, the app also stops.
+Protection lasts until an unmarked list is explicitly opened. The standalone
+SQLite importer uses the same guard when loading source files.
+
+To test on a **disposable list**:
+
+1. Open `trial.txt`, start a timer, and note the saved file contents.
+2. Create an empty `trial.txt.migrated.json` beside it. Try stopping the
+   timer or wait for the next external-change check.
+3. Save a recovery copy under a new name. Verify it has the stopped time
+   and the original is unchanged. Reopen the app with the marker still
+   present: it should warn without restoring the old timer.
+4. Open another unmarked test list and verify normal saves still work.
+
+The checks cannot lock out another computer or make two file replacements
+atomic. A delayed marker or one arriving after the final check can still
+leave divergent copies. Keep the originals and review recovery copies
+before combining work. The conversion and connection flows below are
+planned, not enabled.
+
+## Planned upgrade
+
 **Updating the program is not consent to move data or upload it.** The
 existing updater still updates the checkout and restarts. Before the app opens
 `last_file`, it checks the saved storage choice, any pending import and the

@@ -27,6 +27,39 @@ class TodoFormatError(ValueError):
     pass
 
 
+class MigrationMarkerError(OSError):
+    """The legacy file may have been superseded by a database."""
+
+    def __init__(self, path: Path, reason: str):
+        super().__init__(f"{path.name} is protected. {reason}")
+        self.path = path
+
+
+def check_legacy_file(path: Path) -> None:
+    """Reject marked paths without trusting or opening marker contents.
+
+    Args:
+        path: Task or archive path, including a proposed new filename.
+
+    Raises:
+        MigrationMarkerError: A marker exists or cannot safely be ruled out.
+    """
+    if path.name.lower().endswith(".migrated.json"):
+        raise MigrationMarkerError(path, "A migration marker is not a task file.")
+    try:
+        for candidate in dict.fromkeys((path.absolute(), path.resolve())):
+            marker = candidate.with_name(candidate.name + ".migrated.json")
+            try:
+                marker.lstat()
+            except FileNotFoundError:
+                continue
+            raise MigrationMarkerError(path, f"Migration marker found:\n{marker}")
+    except MigrationMarkerError:
+        raise
+    except OSError as exc:
+        raise MigrationMarkerError(path, f"Could not check for a migration marker.\n{exc}") from exc
+
+
 def is_date_string(value: str | None) -> bool:
     if not value or not DATE_RE.fullmatch(value):
         return False
@@ -235,7 +268,7 @@ class TodoFileChange:
     task_diff: TodoTaskLineDiff
 
 
-def _atomic_write(path: Path, content: str) -> None:
+def _atomic_write(path: Path, content: str, *, legacy_paths: tuple[Path, ...] = ()) -> None:
     temp_name = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -248,6 +281,9 @@ def _atomic_write(path: Path, content: str) -> None:
             handle.write(content)
 
         for attempt in range(10):
+            # A marker can arrive while the temporary file or a lock is pending.
+            for legacy_path in legacy_paths:
+                check_legacy_file(legacy_path)
             try:
                 Path(temp_name).replace(path)
                 return
@@ -544,9 +580,11 @@ class TodoStore:
 
     def load(self, path: str | os.PathLike[str]) -> list[TodoItem]:
         file_path = Path(path)
+        check_legacy_file(file_path)
         return self.load_content(file_path, file_path.read_text(encoding="utf-8-sig"))
 
     def load_content(self, file_path: Path, content: str) -> list[TodoItem]:
+        check_legacy_file(file_path)
         items = []
         ids = set()
         for index, line in enumerate(content.splitlines()):
@@ -569,11 +607,13 @@ class TodoStore:
         self._clean_serialization = self.serialize_content()
         return self.items
 
-    def save(self) -> None:
+    def save(self, *, archive_path: Path | None = None) -> None:
+        """Save the current list, guarding both paths during an archive operation."""
         if self.path is None:
             raise RuntimeError("No todo.txt file is loaded.")
         content = self.serialize_content()
-        _atomic_write(self.path, content)
+        paths = (self.path,) if archive_path is None else (archive_path, self.path)
+        _atomic_write(self.path, content, legacy_paths=paths)
         self.loaded_content = self._clean_serialization = content
         for index, item in enumerate(self.items):
             item.line_index = index
@@ -593,6 +633,8 @@ class TodoStore:
         if not completed:
             return 0
         file_path = Path(archive_path)
+        check_legacy_file(self.path)
+        check_legacy_file(file_path)
         if file_path.exists() and file_path.samefile(self.path):
             raise ValueError("Choose a different file for the archive.")
         file_path.parent.mkdir(parents=True, exist_ok=True)
@@ -606,17 +648,17 @@ class TodoStore:
         )
         separator = "" if not existing or existing.endswith("\n") else "\n"
         appended = f"{existing}{separator}{archive_lines}\n"
-        _atomic_write(file_path, appended)
+        _atomic_write(file_path, appended, legacy_paths=(self.path, file_path))
 
         previous_items = self.items
         self.items = [item for item in self.items if not item.completed]
         try:
-            self.save()
+            self.save(archive_path=file_path)
         except Exception:
             self.items = previous_items
             # A failed second write must not duplicate tasks on the next attempt.
             if file_path.read_text(encoding="utf-8") == appended:
-                _atomic_write(file_path, existing)
+                _atomic_write(file_path, existing, legacy_paths=(file_path,))
             raise
         return len(completed)
 
