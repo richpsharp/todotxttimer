@@ -17,7 +17,7 @@ import uuid
 from firebase_admin import auth, firestore, get_app
 from werkzeug.serving import make_server
 
-from todo_account import AccountClient, AccountError
+from todo_account import AccountClient, AccountError, SignInRequired
 from todo_core import AppConfig, TodoStore, format_timestamp
 from todo_enrollment import activate_import, join_library, prepare_import, publish_import
 from todo_library import open_library
@@ -266,6 +266,61 @@ class AccountServiceTest(unittest.TestCase):
         self.operator("suspend", owner.uid)
         with self.assertRaisesRegex(AccountError, "access denied"):
             self.client.sync(other, {"action": "status"}, private=True)
+
+    def test_private_reconnect_suspension_replay_and_deletion(self):
+        """Exercise the roadmap example over HTTP with independent sign-ins and files."""
+        _, code = admin.issue_code(self.db, self.email, 1)
+        owner = self.client.check_access(self.account, code)
+        second = self.client.sign_in(self.email, self.password)
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name)
+        source = open_library(root / "desktop.sqlite3", create=True)
+        source.add_from_text("Original tid:t spent:05:00:00")
+        source.save()
+        journal, _ = prepare_import(source, source.path, AppConfig(), self.client, owner)
+        slot = publish_import(journal, self.client, owner)
+        desktop = open_library(activate_import(journal, slot))
+        laptop = open_library(join_library(root / "laptop.sqlite3", slot, self.client, second))
+
+        def send(store, account):
+            request = prepare_sync(store, self.client, account)
+            data = {"action": "sync", "library": request.library_id, "batch": request.batch}
+            return request, self.client.sync(account, data, private=True)
+
+        for day, store, hours in ((1, desktop, 1), (2, laptop, 3)):
+            start = datetime(2026, 6, day, 10, tzinfo=timezone.utc)
+            store.save(start_tid="t", now=start)
+            store.save(stop=True, now=start + timedelta(hours=hours))
+        desktop.toggle_complete("t")
+        desktop.save()
+        apply_sync(desktop, *send(desktop, owner))
+        self.operator("suspend", owner.uid)
+        with self.assertRaises(SignInRequired):
+            send(laptop, second)
+        queued = prepare_sync(laptop, self.client, second)
+        laptop = open_library(laptop.path)
+        self.operator("reactivate", owner.uid)
+        stale, suffix = send(laptop, second)
+        self.assertEqual(stale, queued)
+        self.assertIn("ancestors", suffix)
+        apply_sync(laptop, stale, suffix)
+        lost = send(laptop, second)
+        self.assertEqual(send(laptop, second), lost)
+        apply_sync(laptop, *lost)
+        apply_sync(desktop, *send(desktop, owner))
+        for store in (laptop, desktop):
+            self.assertTrue(store.get_by_id("t").completed)
+            self.assertEqual(store.get_by_id("t").time_spent_seconds, 9 * 3600)
+        laptop.delete_item("t")
+        laptop.save()
+        desktop.update_item("t", description="Offline edit")
+        desktop.save()
+        apply_sync(laptop, *send(laptop, second))
+        apply_sync(desktop, *send(desktop, owner))
+        self.assertFalse(desktop.items)
+        self.assertEqual(desktop.review_count, 1)
+        self.assertFalse(desktop.sync_pending)
 
     def test_cancelled_attempt_is_fenced_and_takeover_credits_one_interval(self):
         _, code = admin.issue_code(self.db, self.email, 1)
