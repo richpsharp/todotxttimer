@@ -12,12 +12,13 @@ import unittest
 from unittest.mock import Mock, patch
 
 from todo_account import Account, AccountError, SignInRequired
-from todo_core import TodoStore, format_timestamp
+from todo_core import AppConfig, TodoStore, format_timestamp
 from todo_enrollment import join_library
 from todo_library import SQLiteStore, open_library
 from todo_report import report_tasks_in_range
 from todo_sync import apply_sync, prepare_sync
 from todo_sync_protocol import exchange
+from todo_upgrade import copy_database
 from tests.test_enrollment import MemoryService
 
 App = run_path(str(Path(__file__).resolve().parents[1] / "todo_timer.pyw"))["TodoTimerApp"]
@@ -57,6 +58,259 @@ class DesktopFixture(unittest.TestCase):
             self.app = App()
             self.app.finish_startup_after_window_is_visible(False)
         return self.app
+
+
+class UpgradePilotTest(DesktopFixture):
+    def setUp(self):
+        super().setUp()
+        mode = patch.dict("os.environ", {"TODOTIMER_UPGRADE_MODE": "pilot",
+                                       "TODOTIMER_SERVICE_URL": "", "TODOTIMER_FIREBASE_API_KEY": ""})
+        mode.start()
+        self.addCleanup(mode.stop)
+
+    def start(self, *actions):
+        """Select explicit choices in real modal windows, without grabbing the test desktop."""
+        self.labels = []
+        choices = iter(actions)
+
+        def choose(dialog):
+            widgets = [child for frame in dialog.winfo_children() for child in frame.winfo_children()]
+            self.labels.extend(w.cget("text") for w in widgets if w.winfo_class() == "TButton")
+            if type(dialog).__name__ == "UpgradeListDialog":
+                self.summary = next(w.cget("text") for w in widgets if w.winfo_class() == "TLabel")
+            action = next(choices)
+            if action is None:
+                dialog.destroy()
+            elif action == "stop_at_close":
+                dialog._finish(action)
+            else:
+                dialog.finish(action)
+
+        with patch.object(self.app.root, "wait_window", side_effect=choose):
+            app = self.restart()
+        self.assertEqual(list(choices), [])
+        return app
+
+    def test_new_install_defaults_to_local_only_after_confirmation(self):
+        app = self.start(None)
+        self.assertIn("Start a new local list", self.labels)
+        self.assertFalse(app.config.sqlite_file)
+        self.assertFalse((self.folder / "local").exists())
+        app = self.start("new")
+        self.assertIsInstance(app.store, SQLiteStore)
+        self.assertFalse(app.store.sync_connected)
+        self.assertTrue(app.store.path.is_file())
+        app.quick_add_var.set("Still here tid:one")
+        app.quick_add()
+        app = self.start()
+        self.assertEqual(app.store.get_by_id("one").description, "Still here")
+
+    def test_lost_or_broken_config_does_not_offer_a_fresh_install(self):
+        local = self.folder / "local"
+        previous = open_library(local / "old.sqlite3", create=True)
+        for broken in (False, True):
+            if broken:
+                self.app.config_store.path.write_text("bad config")
+            app = self.start(None)
+            self.assertNotIn("Start a new local list", self.labels)
+            self.assertIn("Restore a backup", self.labels)
+            self.assertTrue(app.migration_blocked)
+            app.save_close_state()
+            self.assertEqual(list(local.iterdir()), [previous.path])
+            if broken:
+                self.assertEqual(app.config_store.path.read_text(), "bad config")
+
+    def test_legacy_defer_then_local_verification_and_old_file_warning(self):
+        todo, archive = self.folder / "work.txt", self.folder / "done.txt"
+        todo.write_text("Work tid:work spent:01:00:00\n")
+        archive.write_text("x 2026-04-02 Done tid:done spent:00:10:00\n")
+        self.app.open_file(str(todo))
+        self.app.set_archive_file(str(archive))
+        app = self.start("text")
+        self.assertEqual(app.store.path, todo)
+        self.assertFalse(list(self.folder.glob("*.migrated.json")))
+        config = app.config_store.path.read_bytes()
+        app = self.start("local", None)
+        self.assertEqual(app.config_store.path.read_bytes(), config)
+        self.assertFalse(app.store.items)
+        self.assertFalse(list(self.folder.glob("*.migrated.json")))
+        with patch.object(App, "run_in_background", lambda self, work, done: done(work())):
+            app = self.start("local", "upgrade")
+            self.assertIsInstance(app.store, SQLiteStore)
+            self.assertFalse(app.legacy_review)
+            archive.write_text("x Changed on an old machine tid:done\n")
+            todo.write_text("New work from old app tid:late\n")
+            app.next_external_todo_check_at = datetime.min
+            app.check_for_external_todo_changes_if_due()
+        self.assertIn(str(todo), app.legacy_review)
+        self.assertIn(str(archive), app.legacy_review)
+        self.assertTrue(app.legacy_review_button.grid_info())
+        self.assertEqual(app.store.get_by_id("work").time_spent_seconds, 3600)
+        self.assertEqual(app.store.archived_items()[0].time_spent_seconds, 600)
+        self.assertFalse(app.tree.exists("late"))
+        self.assertIn("New work", todo.read_text())
+
+    def test_upgrade_refuses_missing_archive_and_conflicted_copy_before_activation(self):
+        todo = self.folder / "work.txt"
+        archive = self.folder / "archive.txt"
+        todo.write_text("Original tid:one\n")
+        self.app.open_file(str(todo))
+        self.app.set_archive_file(str(archive))
+        with patch("tkinter.messagebox.showerror") as error:
+            app = self.start("local")
+            self.assertIn("archive.txt", error.call_args.args[1])
+            self.assertTrue(app.migration_blocked)
+            self.assertFalse(app.config.sqlite_file)
+            archive.touch()
+            (self.folder / "work (laptop's conflicted copy).txt").touch()
+            app = self.start("local")
+            self.assertIn("conflicted copy", error.call_args.args[1])
+            self.assertFalse(app.config.sqlite_file)
+            self.assertFalse(list(self.folder.glob("*.migrated.json")))
+
+    def test_preview_checks_banked_time_and_recovers_a_running_timer_once(self):
+        todo, archive = self.folder / "todo.txt", self.folder / "archive.txt"
+        close = datetime.now() - timedelta(minutes=1)
+        start = format_timestamp(close - timedelta(minutes=10))
+        todo.write_text(f"Working tid:task spent:00:30:00 active:{start}\n")
+        archive.write_text("x 2026-04-02 Done tid:done spent:00:20:00\n")
+        config = self.app.config
+        config.last_file, config.archive_file = str(todo), str(archive)
+        config.last_closed_at = format_timestamp(close)
+        self.app.config_store.save(config)
+        with patch.object(App, "run_in_background", lambda self, work, done: done(work())), \
+                patch("tkinter.messagebox.askyesno", side_effect=AssertionError):
+            app = self.start("local", "upgrade", "stop_at_close")
+            self.assertIn("1 archived, 00:50:00 banked", self.summary)
+            self.assertFalse(app.store.running_items())
+            app = self.start()
+        self.assertEqual(app.store.get_by_id("task").time_spent_seconds, 2400)
+        self.assertIsNone(app.store.pending)
+        with app.store.sessions.transaction() as db:
+            self.assertEqual([row[0] for row in db.execute("SELECT choice FROM timer_recoveries")],
+                             ["stop_at_close"])
+
+    def test_missing_list_rejects_wrong_backup_then_restores_separately(self):
+        app = self.app
+        original = self.folder / "missing.sqlite3"
+        backup = self.folder / "backup.sqlite3"
+        wrong = self.folder / "other.sqlite3"
+        open_library(wrong, create=True)
+        app.open_sqlite(original, action="new")
+        app.quick_add_var.set("Recovered tid:work")
+        app.quick_add()
+        copy_database(original, backup)
+        before = backup.read_bytes()
+        original.unlink()
+        with patch("tkinter.filedialog.askopenfilename", side_effect=[str(wrong), str(backup)]), \
+                patch("tkinter.messagebox.askyesno", return_value=True), \
+                patch("tkinter.messagebox.showerror") as error:
+            app = self.start("restore")
+            self.assertNotIn("Start a new local list", self.labels)
+            self.assertIn("different library", error.call_args.args[1])
+            self.assertEqual(app.config.sqlite_file, str(original))
+            app = self.start("restore")
+        self.assertFalse(original.exists())
+        self.assertEqual(backup.read_bytes(), before)
+        self.assertNotEqual(app.store.path, backup)
+        self.assertTrue(app.tree.exists("work"))
+        self.assertEqual(app.store.path, Path(app.config_store.load().sqlite_file))
+
+    def test_paused_mode_blocks_conversion_but_keeps_local_lists_usable(self):
+        todo = self.folder / "work.txt"
+        todo.write_text("Task tid:t\n")
+        self.app.open_file(str(todo))
+        with patch.dict("os.environ", TODOTIMER_UPGRADE_MODE="paused"):
+            app = self.start()
+            self.assertEqual(app.file_menu.entrycget("Upgrade this list...", "state"), "disabled")
+            app.offer_list_upgrade()
+            self.assertEqual(app.store.path, todo)
+            self.assertFalse(list(self.folder.glob("*.migrated.json")))
+            app.open_sqlite(self.folder / "existing.sqlite3", action="new")
+            app.quick_add_var.set("Available tid:local")
+            app.quick_add()
+            app = self.start()
+            self.assertTrue(app.tree.exists("local"))
+
+    def test_offline_account_failure_does_not_load_stale_timer_with_or_without_marker(self):
+        todo = self.folder / "stale.txt"
+        todo.write_text("Old tid:stale active:2026-01-01-00-00-00\n")
+        self.app.config.last_file = str(todo)
+        self.app.config_store.save(self.app.config)
+        saved = self.app.config_store.path.read_bytes()
+
+        def sign_in(instance, callback):
+            instance.sync_account = Account("test@example.test", "active", "token", "owner")
+            callback()
+
+        with patch.dict("os.environ", TODOTIMER_SERVICE_URL="https://test.example",
+                        TODOTIMER_FIREBASE_API_KEY="public"), patch.object(App, "manage_sync_account", sign_in), \
+                patch.object(App, "run_in_background", lambda self, work, done: done(AccountError("Offline"))), \
+                patch("tkinter.messagebox.showerror") as error, \
+                patch.object(TodoStore, "load", side_effect=AssertionError):
+            for marked in (False, True):
+                if marked:
+                    todo.with_name("stale.txt.migrated.json").write_text("{}")
+                app = self.start("connect")
+                self.assertIn("Connect to my private library", self.labels)
+                self.assertEqual("Not now, use text files" in self.labels, not marked)
+                self.assertTrue(app.migration_blocked)
+                self.assertFalse(app.store.items)
+                self.assertFalse(app.todo_shadow.shadow_path_for(todo).exists())
+                self.assertEqual(app.config_store.path.read_bytes(), saved)
+            self.assertEqual(error.call_count, 2)
+
+    def test_join_checks_delayed_marker_and_reports_old_edits_after_offline_restart(self):
+        todo, laptop = self.folder / "original.txt", self.folder / "laptop.txt"
+        todo.write_text("From the desktop tid:work spent:01:00:00\n")
+        laptop.write_bytes(todo.read_bytes())
+        self.app.open_file(str(todo))
+        owner = Account("test@example.test", "active", "token", "owner")
+        self.app.sync_account = owner
+        service = MemoryService()
+
+        def sign_in(instance, callback):
+            instance.sync_account = owner
+            callback()
+
+        with patch.object(App, "run_in_background", lambda self, work, done: done(work())), \
+                patch("todo_account.AccountClient.from_environment", return_value=service), \
+                patch("tkinter.messagebox.askyesno", return_value=True):
+            self.app.connect_private_library()
+            # Simulate the second profile before Dropbox has delivered its marker.
+            self.app.config_store.save(AppConfig(last_file=str(laptop)))
+            with patch.dict("os.environ", TODOTIMER_SERVICE_URL=service.service_url,
+                            TODOTIMER_FIREBASE_API_KEY="public"), \
+                    patch.object(App, "manage_sync_account", sign_in), \
+                    patch.object(TodoStore, "load", side_effect=AssertionError):
+                app = self.start("connect")
+            self.assertTrue(app.store.private_library)
+            self.assertFalse(app.legacy_review)
+            marker = self.folder / "laptop.txt.migrated.json"
+            marker.write_bytes((self.folder / "original.txt.migrated.json").read_bytes())
+            app = self.start()
+            self.assertFalse(app.legacy_review)
+            laptop.write_text("Old client edited this tid:work\n")
+            app = self.start()
+        self.assertIn(str(laptop), app.legacy_review)
+        self.assertTrue(app.legacy_review_button.grid_info())
+        self.assertEqual(app.store.get_by_id("work").description, "From the desktop")
+        self.assertEqual(len(json.loads(service.slot["history"])), 1)
+
+    def test_paused_desktop_cannot_start_a_saved_but_unclaimed_import(self):
+        app = self.app
+        service = MemoryService()
+        app.upgrade_mode = "paused"
+        app.sync_account = Account("test@example.test", "active", "token", "owner")
+        app.config.pending_private = {"service": service.service_url, "uid": "owner"}
+        with patch.object(app, "run_in_background", side_effect=lambda work, done: done(work())), \
+                patch("todo_account.AccountClient.from_environment", return_value=service), \
+                patch("tkinter.messagebox.askyesnocancel", return_value=True), \
+                patch("tkinter.messagebox.showerror") as error:
+            app.connect_private_library()
+        self.assertIn("upgrades are paused", error.call_args.args[1])
+        self.assertIsNone(service.slot)
+        self.assertTrue(app.config.pending_private)
 
 
 class AccountDesktopTest(DesktopFixture):
