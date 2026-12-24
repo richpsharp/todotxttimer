@@ -113,10 +113,12 @@ x 2026-04-25 2026-04-23 Send invoice +client tid:invoice-1
 
 Settings live in `TodoTimerTXT/config.json` under the application data or configuration directory. The app keeps a full copy of each opened list under `TodoTimerTXT/todo_shadows/` to compare changes between launches. These files may contain private task text. An unreadable settings file is backed up before a replacement is written.
 
-The optional [account pilot](docs/account-pilot.md) adds **Tools → Sync
-account** only on configured installations. Sign-in and activation do not
-upload tasks, link a list or change how your timer works. You do not need
-an account, Firebase packages or Java to use the desktop app.
+On configured installations, **Tools → Sync account** signs into the
+[account pilot](docs/account-pilot.md). Sign-in alone never uploads your
+list. **Tools → Sync now** is a [manual test with disposable data](docs/manual-sync.md)
+that requires an empty local list and confirmation. Existing lists and
+text files are not enrolled. Normal desktop use requires no account,
+Firebase packages or Java.
 
 ## Protected lists
 

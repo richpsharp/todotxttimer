@@ -1,10 +1,12 @@
-"""Opt-in account client. No access to tasks, settings or admin credentials."""
+"""Opt-in account client. No access to local storage or admin credentials."""
 
 from dataclasses import dataclass, field
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 import json
 import os
 from urllib.parse import quote, urlsplit
+
+from todo_sync_protocol import MAX_HISTORY_BYTES
 
 
 class AccountError(Exception):
@@ -18,6 +20,7 @@ class Account:
     email: str
     status: str
     token: str = field(repr=False)
+    uid: str = ""
 
 
 class AccountClient:
@@ -66,7 +69,7 @@ class AccountClient:
             body = json.dumps(data).encode() if data is not None else None
             client.request("POST" if body else "GET", path, body, headers)
             response = client.getresponse()
-            result = json.loads(response.read(65536))
+            result = json.loads(response.read(MAX_HISTORY_BYTES + 1024))
             if not isinstance(result, dict):
                 raise ValueError("Invalid response")
             return response.status, result
@@ -108,7 +111,7 @@ class AccountClient:
             self.service_url + path, {"code": code} if code else None, account.token,
         )
         if status == 200 and data.get("status") == "active":
-            return Account(data["email"], "active", account.token)
+            return Account(data["email"], "active", account.token, data["uid"])
         if status == 401:
             raise AccountError("Your sign-in expired. Sign out and sign in again.")
         if status == 403:
@@ -118,3 +121,28 @@ class AccountClient:
             if reason == "invalid_code":
                 raise AccountError("This code is unavailable for this account. Check it or request another.")
         raise AccountError("Cannot confirm access. Local work is still available.")
+
+    def sync(self, account: Account, batch: dict) -> dict:
+        """Send one frozen private batch, never forwarding a local target UID.
+
+        Args:
+            account: Active sign-in for the connected pilot.
+            batch: Operation ID, base cursor and changes from the SQLite outbox.
+
+        Returns:
+            Service cursor and ordered batches, validated before local application.
+        """
+        if account.status != "active" or not account.uid:
+            raise AccountError("Sign in to an activated account first.")
+        status, data = self._request(self.service_url + "/v1/pilot/sync", batch, account.token)
+        if status == 200:
+            return data
+        if status == 401:
+            raise AccountError("Your sign-in expired. Sign out and sign in again.")
+        if status == 403:
+            raise AccountError("Sync access denied. Check your account. Local work is still available.")
+        if status == 409:
+            raise AccountError("Sync conflict. Keep both copies for review. No local work was replaced.")
+        if status == 413:
+            raise AccountError("The test library is full. Changes are still saved locally.")
+        raise AccountError("Sync failed. Local changes are saved. Retry Sync now.")
