@@ -1,6 +1,8 @@
 """Shared, bounded wire format for the disposable private sync pilot."""
 
 from collections import defaultdict
+from datetime import date
+import hashlib
 import json
 import re
 
@@ -25,12 +27,19 @@ class SyncConflict(ValueError):
     """The changes need review, not a blind overwrite."""
 
 
-def validate_batch(batch: dict) -> None:
+def import_digest(batch: dict) -> str:
+    """Fingerprint a verified initial batch independently of JSON key order."""
+    payload = json.dumps(batch, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def validate_batch(batch: dict, *, initial: bool = False) -> None:
     """Validate an untrusted request or returned change batch.
 
     Args:
         batch: Operation UUID, integer base cursor and ordered list of
             {kind, row} changes. Rows contain exactly the fields above.
+        initial: Allow the opening-day attribution only on a migration snapshot.
 
     Raises:
         ValueError: Invalid identifiers, field types, dates or time records.
@@ -45,6 +54,15 @@ def validate_batch(batch: dict) -> None:
         if not isinstance(change, dict) or change.keys() != {"kind", "row"}:
             raise ValueError("Invalid change.")
         kind, row = change["kind"], change["row"]
+        if initial and kind == "opening_days":
+            if (not isinstance(row, dict) or row.keys() != {"task_id", "day", "seconds"}
+                    or not isinstance(row["task_id"], str) or not ID.fullmatch(row["task_id"])
+                    or not isinstance(row["day"], str) or date.fromisoformat(row["day"]).isoformat() != row["day"]
+                    or type(row["seconds"]) is not int or row["seconds"] <= 0
+                    or (kind, row["task_id"]) in seen):
+                raise ValueError("Invalid opening-day attribution.")
+            seen.add((kind, row["task_id"]))
+            continue
         if (not isinstance(kind, str) or kind not in FIELDS or not isinstance(row, dict)
                 or row.keys() != set(FIELDS[kind])):
             raise ValueError("Unexpected record fields.")
@@ -71,7 +89,8 @@ def validate_batch(batch: dict) -> None:
             parse_timestamp(row["last_worked_at"])
             if (task.priority != row["priority"] or task.description != row["description"]
                     or row["opening_seconds"] < 0 or row["completed"] not in (0, 1)
-                    or row["archived"] not in (0, 1) or row["archived"] > row["completed"]):
+                    or row["archived"] not in (0, 1)
+                    or (not initial and row["archived"] > row["completed"])):
                 raise ValueError("Invalid task.")
         elif kind == "work_sessions":
             recorded_time(row["started_at"], row["start_offset"])
@@ -119,6 +138,11 @@ def exchange(history: list[dict], batch: dict) -> dict:
             return {"cursor": revision, "batches": history[base:revision]}
         for change in entry["changes"]:
             kind, row = change["kind"], change["row"]
+            if kind == "opening_days":
+                if (revision != 1 or row["task_id"] not in tasks
+                        or row["seconds"] > tasks[row["task_id"]]["opening_seconds"]):
+                    raise SyncConflict("Opening-day seconds do not match a task balance.")
+                continue
             identity = row["id"]
             if kind == "tasks":
                 if incoming and identity in changed:
