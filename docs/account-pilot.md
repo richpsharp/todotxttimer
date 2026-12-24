@@ -150,4 +150,4 @@ a suspension or spend another invitation for an already active user.
   Every future protected operation must verify the caller and recheck
   their current grant, including inside a transaction for protected writes.
   The displayed status is not authorization. [Existing-list enrollment](private-upgrade.md)
-  is a separate opt-in pilot. Automatic sync is a later step.
+  is a separate opt-in pilot with [optional background sync](offline-sync.md).
