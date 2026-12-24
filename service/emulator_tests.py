@@ -5,6 +5,7 @@ from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from http.client import HTTPConnection
 from io import StringIO
+import json
 import os
 from pathlib import Path
 import secrets
@@ -17,11 +18,12 @@ import uuid
 from firebase_admin import auth, firestore, get_app
 from werkzeug.serving import make_server
 
-from todo_account import AccountClient, AccountError, SignInRequired
+from todo_account import AccountClient, AccountError, SignInRequired, SyncPaused
 from todo_core import AppConfig, TodoStore, format_timestamp
-from todo_enrollment import activate_import, join_library, prepare_import, publish_import
+from todo_enrollment import activate_import, join_library, prepare_import, publish_import, review_source
 from todo_library import open_library
 from todo_sync import apply_sync, prepare_sync
+from todo_upgrade import copy_database
 from . import admin
 from .api import create_app
 
@@ -266,6 +268,132 @@ class AccountServiceTest(unittest.TestCase):
         self.operator("suspend", owner.uid)
         with self.assertRaisesRegex(AccountError, "access denied"):
             self.client.sync(other, {"action": "status"}, private=True)
+
+    def test_upgrade_pause_only_blocks_new_claims(self):
+        """Stop new imports without stranding earlier reservations or downloads."""
+        _, code = admin.issue_code(self.db, self.email, 1)
+        owner = self.client.check_access(self.account, code)
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "local.sqlite3"
+            store = open_library(path, create=True)
+            store.add_from_text("Existing work tid:existing")
+            store.save()
+            journal, _ = prepare_import(store, path, AppConfig(), self.client, owner)
+            with patch.dict(self.api.config, PAUSE_IMPORTS=True):
+                with self.assertRaisesRegex(SyncPaused, "upgrades are paused"):
+                    publish_import(journal, self.client, owner)
+                self.assertEqual(self.client.sync(owner, {"action": "status"}, private=True),
+                                 {"state": "absent"})
+            self.client.sync(owner, {"action": "claim", "manifest": journal["manifest"]}, private=True)
+            with patch.dict(self.api.config, PAUSE_IMPORTS=True):
+                slot = publish_import(journal, self.client, owner)
+                other = join_library(Path(folder) / "joined.sqlite3", slot, self.client, owner)
+                self.assertEqual(open_library(other).get_by_id("existing").description, "Existing work")
+
+    def test_multi_device_upgrade_rehearsal(self):
+        """Replay the pilot with separate sign-ins and local directories, not hosted data."""
+        _, code = admin.issue_code(self.db, self.email, 1)
+        owner = self.client.check_access(self.account, code)
+        second = self.client.sign_in(self.email, self.password)
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        todo, archive = root / "todo.txt", root / "archive.txt"
+        close = (datetime.now() - timedelta(days=9)).replace(
+            hour=12, minute=0, second=0, microsecond=0).astimezone()
+        start = format_timestamp(close - timedelta(minutes=15))
+        todo.write_text(f"Pilot task tid:work spent:05:00:00 active:{start}\n")
+        archive.write_text("x 2026-01-01 Done tid:done spent:00:30:00\n")
+        originals = todo.read_bytes(), archive.read_bytes()
+        laptop_dir = root / "laptop"
+        laptop_dir.mkdir()
+        stale, old_archive = laptop_dir / todo.name, laptop_dir / archive.name
+        stale.write_bytes(originals[0])
+        old_archive.write_bytes(originals[1])
+        settings = AppConfig(last_file=str(todo), archive_file=str(archive),
+                             last_closed_at=format_timestamp(close))
+        store = TodoStore()
+        store.load(todo)
+        marker = root / "todo.txt.migrated.json"
+
+        def exchange_work(library, account):
+            request = prepare_sync(library, self.client, account)
+            data = {"action": "sync", "library": request.library_id, "batch": request.batch}
+            return apply_sync(library, request, self.client.sync(account, data, private=True))
+
+        with patch.dict(self.api.config, PILOT_USAGE=True), self.assertLogs(self.api.logger, "INFO") as logs:
+            # Decline the preview. The account and originals must still be untouched.
+            _, counts = prepare_import(store, root / "cancelled.sqlite3", settings, self.client, owner)
+            self.assertEqual(counts, {"tasks": 1, "archive": 1, "seconds": 19800})
+            self.assertFalse(marker.exists())
+            self.assertEqual(self.client.sync(owner, {"action": "status"}, private=True), {"state": "absent"})
+            with patch("todo_enrollment.datetime") as clock:
+                clock.now.return_value = close + timedelta(seconds=30)
+                journal, _ = prepare_import(store, root / "desktop.sqlite3", settings, self.client, owner)
+            saved = json.dumps(journal)
+            # Lose the replies after reservation and publication. Retry from the same journal.
+            self.client.sync(owner, {"action": "claim", "manifest": journal["manifest"]}, private=True)
+            published = publish_import(json.loads(saved), self.client, owner)
+            slot = publish_import(json.loads(saved), self.client, owner)
+            self.assertEqual(slot, published)
+            self.assertFalse(marker.exists())
+            activate_import(journal, slot)
+            desktop = open_library(activate_import(journal, slot))
+            self.assertEqual((todo.read_bytes(), archive.read_bytes()), originals)
+            desktop.sessions.resolve(desktop.pending.id, "stop_at_close", close + timedelta(minutes=1))
+            desktop.reload()
+            exchange_work(desktop, owner)
+            backup = copy_database(desktop.path, root / "early.sqlite3")
+            for day in range(1, 8):
+                now = close + timedelta(days=day)
+                desktop.save(start_tid="work", now=now)
+                desktop.save(stop=True, now=now + timedelta(hours=1))
+                if day == 7:
+                    desktop.update_item("work", description="After one week", due_date="2028-02-29")
+                    desktop.save()
+                exchange_work(desktop, owner)
+
+            # Reconnect with stale active: text and no marker. A delayed marker
+            # must not trigger another import or another timer decision.
+            slot = self.client.sync(second, {"action": "status"}, private=True)
+            manifest = slot["manifest"]
+            self.assertEqual(review_source(stale, old_archive, manifest), "")
+            with patch.object(TodoStore, "load", side_effect=AssertionError):
+                path = join_library(laptop_dir / "tasks.sqlite3", slot, self.client, second)
+                (laptop_dir / marker.name).write_bytes(marker.read_bytes())
+                self.assertEqual(review_source(stale, old_archive, manifest), "")
+                laptop = open_library(path)
+                self.assertEqual(exchange_work(laptop, second), (0, 0))
+            restored = open_library(copy_database(backup, root / "restored.sqlite3", restore=True,
+                                                  expected_id=manifest["library"]))
+            exchange_work(restored, owner)
+            for device in (desktop, laptop, restored):
+                self.assertEqual(device.sessions.library_id, manifest["library"])
+                self.assertIsNone(device.pending)
+                self.assertFalse(device.running_items())
+                task = device.get_by_id("work")
+                self.assertEqual((task.description, task.due_date), ("After one week", "2028-02-29"))
+                self.assertEqual(task.time_spent_seconds, 12 * 3600 + 900)
+                self.assertEqual([item.time_spent_seconds for item in device.archived_items()], [1800])
+                with device.sessions.transaction() as db:
+                    self.assertEqual(db.execute("SELECT count(*) FROM work_sessions").fetchone()[0], 8)
+            stale.write_text("Edited on the old laptop tid:work\n")
+            old_archive.unlink()
+            notice = review_source(stale, old_archive, manifest)
+            self.assertIn(str(stale), notice)
+            self.assertIn(str(old_archive), notice)
+            self.assertEqual(open_library(path).get_by_id("work").description, "After one week")
+
+        counters = {"request_bytes", "response_bytes", "read_attempts", "writes", "deletes"}
+        rows = [json.loads(record.getMessage().removeprefix("private_usage ")) for record in logs.records]
+        for row in rows:
+            self.assertEqual(row.keys(), counters | {"action", "status"})
+            self.assertIn(row["action"], {"status", "claim", "publish", "sync"})
+            self.assertEqual(row["status"], 200)
+        totals = {name: sum(row[name] for row in rows) for name in counters}
+        self.assertEqual((totals["writes"], totals["deletes"]), (10, 0))
+        self.assertGreaterEqual(totals["read_attempts"], len(rows) * 2)
+        print("Pilot usage:", json.dumps({"requests": len(rows), **totals}, sort_keys=True))
 
     def test_private_reconnect_suspension_replay_and_deletion(self):
         """Exercise the roadmap example over HTTP with independent sign-ins and files."""
