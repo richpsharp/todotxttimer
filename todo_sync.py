@@ -1,4 +1,4 @@
-"""Manual private sync for deliberately connected, initially empty test lists."""
+"""Manual exchange for both disposable test lists and enrolled private libraries."""
 
 from dataclasses import dataclass
 import json
@@ -21,11 +21,11 @@ class SyncRequest:
     batch: dict
 
 
-def _start_pilot(db: sqlite3.Connection, request: SyncRequest) -> None:
+def install_sync_tracking(db: sqlite3.Connection, request: SyncRequest) -> None:
     """Install opt-in tracking inside the transaction applying the first pull.
 
     Args:
-        db: Empty desktop library. No schema changes are made to other lists.
+        db: Consenting desktop library inside its activation transaction.
         request: Confirmed connection, containing no password or bearer token.
     """
     db.execute("""CREATE TABLE sync_pilot (
@@ -62,7 +62,7 @@ def _check_list(store: SQLiteStore, db: sqlite3.Connection, service: str, uid: s
     if store.sync_connected:
         state = db.execute("SELECT * FROM sync_pilot").fetchone()
         if (state["service"], state["uid"]) != (service, uid):
-            raise ValueError("This test list belongs to another account or service.")
+            raise ValueError("This list belongs to another account or service.")
         return state
     if (db.execute("SELECT 1 FROM tasks LIMIT 1").fetchone()
             or db.execute("SELECT 1 FROM sqlite_master WHERE name='local_import'").fetchone()):
@@ -119,9 +119,12 @@ def prepare_sync(store: SQLiteStore, client: AccountClient, account: Account, *,
     return SyncRequest(store.sessions.library_id, service, uid, batch)
 
 
-def _apply_record(db: sqlite3.Connection, change: dict) -> None:
+def apply_record(db: sqlite3.Connection, change: dict) -> None:
     """Apply one validated task snapshot or immutable time row, preserving local IDs."""
     kind, row = change["kind"], change["row"]
+    if kind == "opening_days":
+        db.execute("INSERT INTO opening_days VALUES (:task_id, :day, :seconds)", row)
+        return
     columns = FIELDS[kind]
     if kind != "tasks":
         db.execute(f"INSERT INTO {kind} ({', '.join(columns)}) VALUES ({', '.join('?' for _ in columns)})",
@@ -162,6 +165,11 @@ def apply_sync(store: SQLiteStore, request: SyncRequest, reply: dict) -> tuple[i
     batch = request.batch
     if store.sessions.library_id != request.library_id:
         raise SyncConflict("This response belongs to another test list.")
+    if store.private_library:
+        if not isinstance(reply, dict) or "pending_session" not in reply:
+            raise SyncConflict("Missing private library state. Changes are still queued.")
+        reply = reply.copy()
+        recovery = reply.pop("pending_session")
     if (not isinstance(reply, dict) or reply.keys() != {"cursor", "batches"}
             or type(reply["cursor"]) is not int or not isinstance(reply["batches"], list)
             or reply["cursor"] != batch["cursor"] + len(reply["batches"])):
@@ -181,7 +189,7 @@ def apply_sync(store: SQLiteStore, request: SyncRequest, reply: dict) -> tuple[i
         if state is None:
             if batch["cursor"] or batch["changes"]:
                 raise SyncConflict("The connected test list changed.")
-            _start_pilot(db, request)
+            install_sync_tracking(db, request)
         elif (state["cursor"] != batch["cursor"]
               or state["pending"] != (json.dumps(batch) if batch["changes"] else None)):
             raise SyncConflict("The local sync position changed. Retry Sync now.")
@@ -191,7 +199,7 @@ def apply_sync(store: SQLiteStore, request: SyncRequest, reply: dict) -> tuple[i
                 if db.execute("SELECT 1 FROM sync_outbox WHERE kind=? AND row_id=? LIMIT 1",
                               (change["kind"], change["row"]["id"])).fetchone():
                     raise SyncConflict("Another edit is pending for this record. Keep both copies for review.")
-                _apply_record(db, change)
+                apply_record(db, change)
                 received += 1
         if db.execute("SELECT 1 FROM task_balances WHERE banked_seconds < 0").fetchone():
             raise SyncConflict("The sync would leave a negative time balance.")
@@ -202,6 +210,8 @@ def apply_sync(store: SQLiteStore, request: SyncRequest, reply: dict) -> tuple[i
             ) WHERE started_at < previous_end LIMIT 1""").fetchone():
             raise SyncConflict("Downloaded work overlaps a local session. Keep both copies for review.")
         db.execute("DELETE FROM sync_outbox WHERE seq <= (SELECT through_seq FROM sync_pilot)")
+        if store.private_library:
+            db.execute("UPDATE private_library SET pending_session=?", (recovery,))
         db.execute("""UPDATE sync_pilot SET cursor=?, pending=NULL, through_seq=NULL,
                       applying=0, last_sync=datetime('now')""", (reply["cursor"],))
     store.reload()

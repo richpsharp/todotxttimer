@@ -16,6 +16,7 @@ from todo_core import TodoStore, format_timestamp
 from todo_library import SQLiteStore, open_library
 from todo_report import report_tasks_in_range
 from todo_sync_protocol import exchange
+from tests.test_enrollment import MemoryService
 
 App = run_path(str(Path(__file__).resolve().parents[1] / "todo_timer.pyw"))["TodoTimerApp"]
 
@@ -57,6 +58,106 @@ class DesktopFixture(unittest.TestCase):
 
 
 class AccountDesktopTest(DesktopFixture):
+    def test_lost_publication_reply_and_missing_candidate_offer_download_not_import(self):
+        app = self.app
+        todo = self.folder / "source.txt"
+        todo.write_text("Winner tid:source spent:01:00:00\n")
+        app.open_file(str(todo))
+        owner = Account("tester@example.test", "active", "secret", "tester")
+        app.sync_account = owner
+        service = MemoryService()
+
+        def lose_reply(work, done):
+            result = work()
+            done(AccountError("Offline") if result["state"] == "published" else result)
+
+        with patch("todo_account.AccountClient.from_environment", return_value=service), \
+                patch("tkinter.messagebox.askyesno", return_value=True), \
+                patch("tkinter.messagebox.showerror") as error, \
+                patch.object(app, "run_in_background", side_effect=lose_reply):
+            app.connect_private_library()
+            error.assert_called_once()
+        saved = app.config_store.load().pending_private
+        self.assertEqual(saved["manifest"], service.slot["manifest"])
+        Path(saved["path"]).unlink()
+        todo.write_text("Changed locally tid:other\n")
+        app = self.restart()
+        app.sync_account = owner
+        with patch("todo_account.AccountClient.from_environment", return_value=service), \
+                patch("tkinter.messagebox.askyesno", return_value=True) as confirm, \
+                patch.object(app, "run_in_background", side_effect=lambda work, done: done(work())), \
+                patch.object(TodoStore, "load", side_effect=AssertionError):
+            app.connect_private_library()
+        self.assertIn("missing", confirm.call_args.args[1])
+        self.assertEqual(app.store.get_by_id("source").time_spent_seconds, 3600)
+        self.assertFalse(app.config_store.load().pending_private)
+        self.assertFalse(app.tree.exists("other"))
+
+    def test_publish_and_sync_existing_text_then_reopen_offline(self):
+        app = self.app
+        todo = self.folder / "work.txt"
+        todo.write_text("Local tid:local spent:01:00:00\n")
+        app.open_file(str(todo))
+        app.sync_account = Account("tester@example.test", "active", "secret", "tester")
+        service = MemoryService()
+        with patch("todo_account.AccountClient.from_environment", return_value=service), \
+                patch("tkinter.messagebox.askyesno", side_effect=[False, True]), \
+                patch.object(app, "run_in_background", side_effect=lambda work, done: done(work())):
+            app.connect_private_library()
+            self.assertIsNone(service.slot)
+            self.assertFalse(app.config.pending_private)
+            self.assertFalse((self.folder / "work.txt.migrated.json").exists())
+            app.connect_private_library()
+            self.assertTrue(app.store.private_library)
+            self.assertFalse(app.config.pending_private)
+            app.quick_add_var.set("After publication tid:second")
+            app.quick_add()
+            app.sync_now()
+            self.assertEqual(len(json.loads(service.slot["history"])), 2)
+        self.assertNotIn("secret", app.config_store.path.read_text())
+        with patch("todo_account.AccountClient.from_environment", side_effect=AssertionError):
+            app = self.restart()
+        self.assertTrue(app.store.private_library)
+        self.assertEqual(app.store.get_by_id("local").time_spent_seconds, 3600)
+        self.assertTrue(app.tree.exists("second"))
+
+    def test_startup_checks_account_before_loading_stale_timer_or_touching_shadow(self):
+        app = self.app
+        app.open_sqlite(self.folder / "original.sqlite3", action="new")
+        app.quick_add_var.set("Published tid:original")
+        app.quick_add()
+        owner = Account("tester@example.test", "active", "secret", "tester")
+        app.sync_account = owner
+        service = MemoryService()
+        with patch("todo_account.AccountClient.from_environment", return_value=service), \
+                patch("tkinter.messagebox.askyesno", return_value=True), \
+                patch.object(app, "run_in_background", side_effect=lambda work, done: done(work())):
+            app.connect_private_library()
+        stale = self.folder / "stale.txt"
+        stale.write_text("Stale tid:stale active:2026-01-01-00-00-00\n")
+        app.config.sqlite_file = app.config.sqlite_library_id = ""
+        app.config.last_file = str(stale)
+        app.config_store.save(app.config)
+
+        def sign_in(instance, callback):
+            instance.sync_account = owner
+            callback()
+
+        with patch.dict("os.environ", {"TODOTIMER_SERVICE_URL": service.service_url,
+                                       "TODOTIMER_FIREBASE_API_KEY": "public"}), \
+                patch.object(App, "manage_sync_account", sign_in), \
+                patch("todo_account.AccountClient.from_environment", return_value=service), \
+                patch("tkinter.messagebox.askyesno", return_value=True) as confirm, \
+                patch.object(App, "run_in_background", lambda self, work, done: done(work())), \
+                patch.object(TodoStore, "load", side_effect=AssertionError), \
+                patch.object(App, "recover_left_running_timer", side_effect=AssertionError):
+            app = self.restart()
+        self.assertIn("differ", confirm.call_args.args[1])
+        self.assertTrue(app.store.private_library)
+        self.assertFalse(app.store.running_items())
+        self.assertTrue(app.tree.exists("original"))
+        self.assertFalse(app.todo_shadow.shadow_path_for(stale).exists())
+
     def test_manual_sync_requires_consent_and_keeps_a_failed_push_pending(self):
         app = self.app
         app.open_sqlite(self.folder / "pilot.sqlite3", action="new")

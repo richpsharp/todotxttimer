@@ -149,5 +149,5 @@ a suspension or spend another invitation for an already active user.
 - The [server SDK bypasses Firestore rules](https://firebase.google.com/docs/firestore/security/get-started).
   Every future protected operation must verify the caller and recheck
   their current grant, including inside a transaction for protected writes.
-  The displayed status is not authorization. Existing-list enrollment and
-  automatic sync are [later steps](implementation-roadmap.md).
+  The displayed status is not authorization. [Existing-list enrollment](private-upgrade.md)
+  is a separate opt-in pilot. Automatic sync is a later step.

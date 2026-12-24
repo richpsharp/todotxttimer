@@ -122,19 +122,21 @@ class AccountClient:
                 raise AccountError("This code is unavailable for this account. Check it or request another.")
         raise AccountError("Cannot confirm access. Local work is still available.")
 
-    def sync(self, account: Account, batch: dict) -> dict:
+    def sync(self, account: Account, batch: dict, *, private: bool = False) -> dict:
         """Send one frozen private batch, never forwarding a local target UID.
 
         Args:
             account: Active sign-in for the connected pilot.
-            batch: Operation ID, base cursor and changes from the SQLite outbox.
+            batch: Frozen test batch, or a private library action with its arguments.
+            private: Use the coordinated library endpoint, never the test list.
 
         Returns:
             Service cursor and ordered batches, validated before local application.
         """
         if account.status != "active" or not account.uid:
             raise AccountError("Sign in to an activated account first.")
-        status, data = self._request(self.service_url + "/v1/pilot/sync", batch, account.token)
+        route = "/v1/library" if private else "/v1/pilot/sync"
+        status, data = self._request(self.service_url + route, batch, account.token)
         if status == 200:
             return data
         if status == 401:
@@ -142,7 +144,10 @@ class AccountClient:
         if status == 403:
             raise AccountError("Sync access denied. Check your account. Local work is still available.")
         if status == 409:
+            if private:
+                raise AccountError("The private library changed or has a pending recovery. "
+                                   "Check its status before retrying. Your local work is saved.")
             raise AccountError("Sync conflict. Keep both copies for review. No local work was replaced.")
         if status == 413:
-            raise AccountError("The test library is full. Changes are still saved locally.")
+            raise AccountError("The pilot library is full. Changes are still saved locally.")
         raise AccountError("Sync failed. Local changes are saved. Retry Sync now.")

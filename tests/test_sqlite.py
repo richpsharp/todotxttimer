@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from todo_core import TodoFormatError, TodoStore
 from todo_sqlite import SCHEMA_VERSION, export_files, import_files
-from todo_sessions import DESKTOP_VERSION, SessionStore
+from todo_sessions import PRIVATE_VERSION, SessionStore
 
 
 class SQLiteTest(unittest.TestCase):
@@ -132,7 +132,7 @@ class SQLiteTest(unittest.TestCase):
             export_files(self.database, self.output)
         self.assertFalse(self.database.exists())
         with closing(sqlite3.connect(self.database)) as database:
-            database.execute(f"PRAGMA user_version = {DESKTOP_VERSION + 1}")
+            database.execute(f"PRAGMA user_version = {PRIVATE_VERSION + 1}")
         with self.assertRaisesRegex(TodoFormatError, "Unsupported schema version"):
             export_files(self.database, self.output)
         self.assertFalse(self.output.exists())

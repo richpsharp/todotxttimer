@@ -4,24 +4,28 @@ import json
 
 from firebase_admin import auth, exceptions, firestore
 from flask import Flask, g, request
-from google.api_core.exceptions import GoogleAPICallError
+from google.api_core.exceptions import AlreadyExists, GoogleAPICallError
 
 from todo_sync_protocol import MAX_HISTORY_BYTES, SyncConflict, exchange, validate_batch
 from .access import AccessDenied, account_ref, activate, connect, require_access
+from .library import library_request, validate_library_request
 
 
-def _sync_private(transaction, owner, batch: dict) -> dict:
+def _sync_private(transaction, owner, batch: dict, *, private: bool) -> dict:
     """Check the current grant and commit the ordered pilot log and receipts together.
 
     Args:
         transaction: A fresh Firestore transaction for this exchange.
         owner: Account reference derived solely from the verified Firebase token.
         batch: Validated cursor, operation and changes for this account.
+        private: Dispatch to the coordinated library instead of disposable sync.
 
     Returns:
         The accepted cursor and batches since the caller's cursor.
     """
     require_access(owner.get(transaction=transaction))
+    if private:
+        return library_request(transaction, owner, batch)
     pilot = owner.collection("pilots").document("manual-v1")
     snapshot = pilot.get(transaction=transaction)
     history = json.loads(snapshot.get("history")) if snapshot.exists else []
@@ -62,8 +66,8 @@ def create_app() -> Flask:
         """Verify identity before any account or sync request."""
         if request.endpoint is None:
             return
-        if request.endpoint == "sync":
-            request.max_content_length = MAX_HISTORY_BYTES
+        if request.endpoint in ("sync", "library"):
+            request.max_content_length = MAX_HISTORY_BYTES + 1024
         if request.args or (request.method != "POST" and request.get_data()):
             return {"error": "invalid_request"}, 400
         scheme, _, token = request.headers.get("Authorization", "").partition(" ")
@@ -93,16 +97,28 @@ def create_app() -> Flask:
             require_access(g.owner.get())
         return {"uid": g.owner.id, "email": g.email, "status": "active"}
 
+    @server.post("/v1/library", endpoint="library")
     @server.post("/v1/pilot/sync")
     def sync():
-        """Accept one bounded operation or pull without a write."""
+        """Keep the disposable pilot and coordinated account library isolated."""
+        private = request.endpoint == "library"
+        validate = validate_library_request if private else validate_batch
         try:
             batch = request.get_json(silent=True)
-            validate_batch(batch)
+            validate(batch)
         except (ValueError, OSError, OverflowError, RecursionError):
             return {"error": "invalid_request"}, 400
         try:
-            return firestore.transactional(_sync_private)(db.transaction(), g.owner, batch)
+            process = firestore.transactional(_sync_private)
+            try:
+                return process(db.transaction(), g.owner, batch, private=private)
+            except AlreadyExists:
+                if not private or batch["action"] != "claim":
+                    raise
+                slot = process(db.transaction(), g.owner, {"action": "status"}, private=True)
+                if slot.get("manifest") != batch["manifest"]:
+                    raise SyncConflict("Another installation owns this slot.") from None
+                return slot
         except SyncConflict:
             return {"error": "conflict"}, 409
         except OverflowError:

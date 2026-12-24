@@ -46,6 +46,7 @@ from todo_core import (
     split_task_description_tags,
 )
 from todo_report import generate_openai_report, report_tasks_in_range
+from todo_enrollment import activate_import, join_library, prepare_import, publish_import, review_source
 from todo_library import SQLiteStore, mark_converted_list, open_library
 from todo_sync import apply_sync, prepare_sync
 from todo_upgrade import copy_database, promote_upgrade, stage_upgrade
@@ -1047,7 +1048,7 @@ class SyncAccountDialog(tk.Toplevel):
                 row=0, columnspan=2, sticky="w",
             )
             message = {
-                "active": "Account active. Manual test sync is available.",
+                "active": "Account active. Manual sync is available.",
                 "suspended": "Access suspended. Contact your administrator.",
                 "verify_email": "Verify your email, then sign in again.",
                 "activation_required": "Activation code",
@@ -1893,6 +1894,8 @@ class TodoTimerApp:
         self.update_check_running = False
         self.report_running = False
         self.sync_account: Account | None = None
+        self.sync_configured = bool(os.environ.get("TODOTIMER_SERVICE_URL")
+                                    and os.environ.get("TODOTIMER_FIREBASE_API_KEY"))
         self.account_request_running = False
         self.check_in_prompt_buckets: dict[str, int] = {}
         self.active_without_timer_started_at: datetime | None = None
@@ -1943,7 +1946,14 @@ class TodoTimerApp:
                 pass
 
         last_file = self.config.last_file.strip()
-        if self.config.sqlite_file:
+        self.check_library_first = bool(self.sync_configured and last_file and not self.config.sqlite_file
+                                        and not self.config.pending_migration)
+        if self.config.pending_private or self.check_library_first:
+            # Do not read a stale active: token, accept a shadow baseline or roll
+            # over day counters before the user chooses the source of truth.
+            self.migration_blocked = True
+            self.path_var.set(last_file)
+        elif self.config.sqlite_file:
             self.open_sqlite(Path(self.config.sqlite_file), startup=True)
         elif last_file:
             self.open_file(last_file)
@@ -1962,12 +1972,26 @@ class TodoTimerApp:
         worked_today_date_changed: bool,
     ) -> None:
         """Offer a saved text list's upgrade before recovering its timer in one store."""
+        if self.config.pending_private:
+            self.status_var.set("Private upgrade paused. Use Tools > Connect private library to resume.")
+            if self.sync_configured:
+                self.connect_private_library()
+        elif self.check_library_first:
+            if messagebox.askyesno(
+                APP_TITLE, "Check your private library before opening the old text list?\n\n"
+                "Yes checks the signed-in account before any import or timer recovery. "
+                "No opens the local text list if it is not protected.", parent=self.root,
+            ):
+                self.connect_private_library()
+            else:
+                self.migration_blocked = False
+                self.open_file(self.config.last_file)
         if (not self.config.sqlite_file and self.store.path and not self.migration_blocked
                 and str(self.store.path.absolute()) not in self.config.keep_text_files):
             self.offer_list_upgrade(startup=True)
         if isinstance(self.store, SQLiteStore):
             self.recover_sqlite_timer()
-        elif not self.config.sqlite_file and not self.legacy_file_blocked():
+        elif not self.config.sqlite_file and not self.migration_blocked and not self.legacy_file_blocked():
             self.restore_daily_timers()
             self.recover_left_running_timer()
             if self.store.running_items() or worked_today_date_changed:
@@ -2216,8 +2240,9 @@ class TodoTimerApp:
         menu.add_cascade(label="View", menu=view_menu)
 
         tools_menu = tk.Menu(menu, tearoff=False)
-        if os.environ.get("TODOTIMER_SERVICE_URL") and os.environ.get("TODOTIMER_FIREBASE_API_KEY"):
+        if self.sync_configured:
             tools_menu.add_command(label="Sync account...", command=self.manage_sync_account)
+            tools_menu.add_command(label="Connect private library...", command=self.connect_private_library)
             tools_menu.add_command(label="Sync now...", command=self.sync_now)
         tools_menu.add_command(
             label="Generate report...",
@@ -2868,7 +2893,13 @@ class TodoTimerApp:
         Returns:
             True when the current list must not be changed or reloaded in place.
         """
+        if self.config.pending_private:
+            self.status_var.set("Private upgrade paused. Use Tools > Connect private library.")
+            return True
         if isinstance(self.store, SQLiteStore):
+            if self.store.waiting_for_importer:
+                self.status_var.set("Waiting for timer recovery. Use Tools > Sync now.")
+                return True
             if self.store.pending or self.config.pending_migration:
                 self.status_var.set("Resolve the pending timer before editing. Use File > Reload.")
                 return True
@@ -3700,6 +3731,21 @@ class TodoTimerApp:
             return
         self.open_sqlite(Path(path), action=action)
 
+    def import_settings(self) -> AppConfig:
+        """Map the text view's temporary row IDs back to keys the importer can match."""
+        totals = self.config.worked_today_seconds.copy()
+        starts = self.config.worked_today_active_started_at.copy()
+        for item in self.store.items:
+            if not item.task_id:
+                key = self.worked_today_task_signature(item)
+                for values in (totals, starts):
+                    if key in values:
+                        values[item.legacy_time_key] = values.pop(key)
+        # A close cutoff already ends the saved segment. Today's text view
+        # may have started a provisional new segment at midnight.
+        return replace(self.config, worked_today_seconds=totals,
+                       worked_today_active_started_at={} if self.config.last_closed_at else starts)
+
     def open_sqlite(self, path: Path, *, action: str = "open", startup: bool = False) -> None:
         """Activate a verified database without falling back to the previous text list.
 
@@ -3708,6 +3754,9 @@ class TodoTimerApp:
             action: Open an existing library, create a new one, or convert the current list.
             startup: Require the remembered identity and defer recovery until Tk is visible.
         """
+        if self.config.pending_private:
+            self.status_var.set("Resume the private upgrade from Tools > Connect private library.")
+            return
         path = path.absolute()
         same = str(path) == self.config.sqlite_file
         try:
@@ -3717,24 +3766,8 @@ class TodoTimerApp:
                 if self.store.path.read_text(encoding="utf-8-sig") != self.store.loaded_content:
                     raise TodoFormatError("The list changed outside the app. Reload before upgrading.")
                 archive = Path(self.config.archive_file) if self.config.archive_file else None
-                # The text view uses temporary IDs for untouched rows. Import reads
-                # the originals again, so only a stored ID or legacy key survives.
-                totals = self.config.worked_today_seconds.copy()
-                starts = self.config.worked_today_active_started_at.copy()
-                for item in self.store.items:
-                    if not item.task_id:
-                        key = self.worked_today_task_signature(item)
-                        for values in (totals, starts):
-                            if key in values:
-                                values[item.legacy_time_key] = values.pop(key)
-                # A close cutoff already ends the saved segment. Today's text
-                # view may have started a provisional new segment at midnight.
-                settings = replace(
-                    self.config, worked_today_seconds=totals,
-                    worked_today_active_started_at={} if self.config.last_closed_at else starts,
-                )
                 staged = stage_upgrade(self.store.path, path, archive_path=archive,
-                                       as_of=datetime.now().astimezone(), config=settings)
+                                       as_of=datetime.now().astimezone(), config=self.import_settings())
                 proof = json.loads((staged.parent / "verified.json").read_text(encoding="utf-8"))
                 # A crash from here onward must resume this exact attempt, not the legacy path.
                 pending = replace(self.config, sqlite_file=str(path), sqlite_library_id="",
@@ -3892,7 +3925,7 @@ class TodoTimerApp:
         self.status_var.set(f"Archive file set to {archive_path}")
 
     def open_file(self, path: str) -> None:
-        if self.config.pending_migration:
+        if self.config.pending_migration or self.config.pending_private:
             self.status_var.set("Finish upgrading with File > Reload before switching.")
             return
         if isinstance(self.store, SQLiteStore) and self.store.running_items():
@@ -4193,7 +4226,7 @@ class TodoTimerApp:
                 parent=self.root,
             )
 
-    def manage_sync_account(self) -> None:
+    def manage_sync_account(self, on_active=None) -> None:
         """Run an explicit pilot sign-in or access check without touching local tasks."""
         if self.account_request_running:
             self.status_var.set("Checking account access...")
@@ -4226,18 +4259,181 @@ class TodoTimerApp:
             else:
                 self.sync_account = result
                 if result.status == "active":
-                    self.status_var.set("Account active. Manual test sync is available.")
+                    self.status_var.set("Account active. Manual sync is available.")
+                    if on_active:
+                        on_active()
                 else:
                     self.status_var.set("Account access not active. Your local list is unchanged.")
-                    self.manage_sync_account()
+                    self.manage_sync_account(on_active)
 
         self.account_request_running = True
         self.status_var.set("Checking account access...")
         self.run_in_background(dialog.action, finished)
 
+    def connect_private_library(self) -> None:
+        """Check the account before choosing to publish, resume or join a library."""
+        if self.account_request_running or self.config.pending_migration:
+            self.status_var.set("Finish the current request or local upgrade first.")
+            return
+        account = self.sync_account
+        if account is None or account.status != "active":
+            self.manage_sync_account(self.connect_private_library)
+            return
+        store = self.store
+        if isinstance(store, SQLiteStore) and store.sync_connected:
+            self.status_var.set("This list is already connected. Use Tools > Sync now.")
+            return
+        if self.quick_add_var.get().strip() or store.has_unsaved_changes or self.todo_save_pending:
+            self.status_var.set("Finish your draft and save changes first.")
+            return
+        try:
+            client = AccountClient.from_environment()
+        except ValueError as exc:
+            messagebox.showerror(APP_TITLE, str(exc), parent=self.root)
+            return
+        if client is None:
+            return
+        pending = self.config.pending_private
+        if pending and (pending["service"], pending["uid"]) != (client.service_url, account.uid):
+            messagebox.showerror(APP_TITLE, "Sign in with the account that started this upgrade.",
+                                 parent=self.root)
+            return
+
+        def run(work, complete):
+            """Keep HTTP off Tk, and never apply a callback to a replacement list."""
+            def finished(result):
+                self.account_request_running = False
+                if self.store is not store:
+                    self.status_var.set("List changed. Check the private library again.")
+                    return
+                try:
+                    if isinstance(result, Exception):
+                        raise result
+                    complete(result)
+                except (AccountError, OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
+                    self.status_var.set("Connection paused. Retry Tools > Connect private library.")
+                    messagebox.showerror(APP_TITLE, f"Private library not opened.\n\n{exc}", parent=self.root)
+
+            self.account_request_running = True
+            self.run_in_background(work, finished)
+
+        def select(path):
+            if (store.has_unsaved_changes or self.quick_add_var.get().strip()
+                    or (not self.config.pending_private and store.running_items())):
+                raise ValueError("Save your changes and stop the current timer before switching lists.")
+            # Commit the selection and clear the retry journal in one settings write.
+            library = open_library(path)
+            if not library.private_library:
+                raise ValueError("Expected a verified private library.")
+            updated = replace(self.config, sqlite_file=str(path), sqlite_library_id=library.sessions.library_id,
+                              pending_private={})
+            self.config_store.save(updated)
+            self.config = updated
+            self.open_sqlite(path)
+            if self.store is not store and library.waiting_for_importer:
+                self.status_var.set("Timer recovery pending on the importing computer. Sync again after it stops.")
+
+        def cancelled(result):
+            if result["state"] != "absent":
+                raise ValueError("This library is already published. Resume the connection.")
+            updated = replace(self.config, pending_private={})
+            self.config_store.save(updated)
+            self.config = updated
+            self.status_var.set("Upgrade cancelled. Original files and local copies kept. Reopen your list.")
+
+        def decide(slot):
+            if store.has_unsaved_changes or self.quick_add_var.get().strip():
+                raise ValueError("Finish your edits and retry.")
+            journal = pending
+            recovery_notice = ""
+            if journal and slot["state"] == "published" and not Path(journal["path"]).is_file():
+                recovery_notice = "The prepared database is missing. Unsent changes may be missing too. "
+                journal = None
+            if journal and slot["state"] != "absent" and slot["manifest"] != journal["manifest"]:
+                # This device lost the claim race. It can only join the winner.
+                if slot["state"] != "published":
+                    raise ValueError("Another computer is preparing this library. Retry when it finishes.")
+                journal = None
+            if journal and slot["state"] != "published":
+                choice = messagebox.askyesnocancel(
+                    APP_TITLE, f"Resume the private upgrade for {account.email}?\n\n"
+                    "Yes resumes this upload. No cancels the unpublished reservation. "
+                    "Cancel leaves it paused.", default="cancel", parent=self.root)
+                if choice is None:
+                    return
+                if not choice:
+                    data = {"action": "cancel", "attempt": journal["manifest"]["attempt"]}
+                    run(partial(client.sync, account, data, private=True), cancelled)
+                    return
+            if not journal:
+                if slot["state"] == "preparing":
+                    raise ValueError("Another computer is preparing this library. Retry when it finishes.")
+                stamp = datetime.now().strftime("%Y_%m_%d_%H_%M_%S")
+                path = self.local_list_folder() / f"private_{uuid.uuid4().hex[:8]}_{stamp}.sqlite3"
+                if slot["state"] == "published":
+                    if store.running_items():
+                        raise ValueError("Stop the current timer before switching to the published library.")
+                    notice = recovery_notice
+                    if isinstance(store, SQLiteStore):
+                        if store.pending:
+                            raise ValueError("Stop the current local timer before switching lists.")
+                        notice += "This computer's local database will be kept separately, not merged. "
+                    elif self.config.last_file:
+                        archive = Path(self.config.archive_file) if self.config.archive_file else None
+                        notice += review_source(Path(self.config.last_file), archive, slot["manifest"])
+                    if self.config.sqlite_library_id and not isinstance(store, SQLiteStore):
+                        notice += "Your old database is unavailable. Unsent work may be missing. "
+                    if slot["pending_session"]:
+                        notice += "Timer recovery is pending on the importing computer. "
+                    if messagebox.askyesno(
+                        APP_TITLE, f"{notice}Connect to {account.email}'s existing library?\n\n"
+                        f"Download to a new local list at {path}. No local tasks or timers will be imported.",
+                        default="no", parent=self.root,
+                    ):
+                        self.status_var.set("Downloading private library...")
+                        run(partial(join_library, path, slot, client, account), select)
+                    return
+                source = store
+                if isinstance(store, SQLiteStore):
+                    path = store.path
+                elif self.config.sqlite_file:
+                    raise ValueError("Restore the missing local database before starting a new import.")
+                elif not store.path:
+                    if not self.config.last_file:
+                        raise ValueError("No private library yet. Open the list to upgrade first.")
+                    change = self.todo_shadow.detect_external_change(self.config.last_file)
+                    if change and not messagebox.askyesno(
+                        APP_TITLE, self.external_todo_change_message(
+                            change, "Review both copies. Use the current disk version for the preview?"
+                        ), default="no", parent=self.root,
+                    ):
+                        return
+                    source = TodoStore()
+                    source.load(self.config.last_file)
+                journal, counts = prepare_import(source, path, self.import_settings(), client, account)
+                if not messagebox.askyesno(
+                    APP_TITLE, f"Publish a private library for {account.email}?\n\n"
+                    f"{counts['tasks']} tasks, {counts['archive']} archived, "
+                    f"{format_duration(counts['seconds'])} banked.\nLocal copy: {path}\n\n"
+                    "Upload task text including notes, links, tags, dates, time history, any pending "
+                    "timer cutoff and source fingerprints. Keep originals unchanged. Manual sync only; no deletion or "
+                    "conflict merging yet. Use pilot data only.", default="no", parent=self.root,
+                ):
+                    return
+                updated = replace(self.config, pending_private=journal)
+                self.config_store.save(updated)
+                self.config = updated
+                self.migration_blocked = True
+            self.status_var.set("Publishing private library...")
+            run(partial(publish_import, journal, client, account),
+                lambda confirmed: select(activate_import(journal, confirmed)))
+
+        self.status_var.set("Checking private library...")
+        run(partial(client.sync, account, {"action": "status"}, private=True), decide)
+
     def sync_now(self) -> None:
-        """Exchange only an opted-in test library, keeping HTTP work outside Tk."""
-        if self.account_request_running:
+        """Exchange an opted-in library, keeping private and disposable lists separate."""
+        if self.account_request_running or self.config.pending_private:
             self.status_var.set("An account request is already running.")
             return
         store = self.store
@@ -4247,7 +4443,7 @@ class TodoTimerApp:
             return
         account = self.sync_account
         if account is None or account.status != "active":
-            self.manage_sync_account()
+            self.manage_sync_account(self.sync_now)
             return
         connect = not store.sync_connected
         if connect:
@@ -4291,11 +4487,36 @@ class TodoTimerApp:
             self.refresh_tree()
             self.update_connection_status()
             pending = " More changes pending." if store.sync_pending else ""
-            self.status_var.set(f"Test sync: sent {sent}, received {received}.{pending}")
+            label = "Private sync" if store.private_library else "Test sync"
+            self.status_var.set(f"{label}: sent {sent}, received {received}.{pending}")
 
         self.account_request_running = True
-        self.status_var.set("Syncing test list...")
-        self.run_in_background(partial(client.sync, account, request.batch), finished)
+        self.status_var.set("Syncing list...")
+        if store.private_library:
+            data = {"action": "sync", "library": request.library_id, "batch": request.batch}
+            takeover = None
+            if store.waiting_for_importer:
+                choice = messagebox.askyesnocancel(
+                    APP_TITLE, "The importing computer has a pending timer.\n\n"
+                    "Yes: check for its decision.\nNo: take over and stop at the saved cutoff. "
+                    "Only do this if the original computer is unavailable.\nCancel: wait.",
+                    default="yes", parent=self.root,
+                )
+                if choice is None:
+                    self.account_request_running = False
+                    self.status_var.set("Waiting for the importing computer.")
+                    return
+                if not choice:
+                    takeover = {"action": "recover", "library": request.library_id,
+                                "session": store.remote_recovery}
+
+            def work():
+                if takeover:
+                    client.sync(account, takeover, private=True)
+                return client.sync(account, data, private=True)
+        else:
+            work = partial(client.sync, account, request.batch)
+        self.run_in_background(work, finished)
 
     def configure_openai_key(self) -> None:
         dialog = OpenAIKeyDialog(self.root, self.config.openai_api_key)
@@ -4544,7 +4765,7 @@ class TodoTimerApp:
         if item is None or self.legacy_file_blocked():
             return
         if isinstance(self.store, SQLiteStore) and self.store.sync_connected:
-            messagebox.showinfo(APP_TITLE, "Deletion is not available for test sync lists yet. "
+            messagebox.showinfo(APP_TITLE, "Deletion is not available for synced lists yet. "
                                 "You can complete and archive this task.", parent=self.root)
             return
         if not messagebox.askyesno(
@@ -5220,7 +5441,11 @@ class TodoTimerApp:
                 self.todo_status_label.configure(foreground="#8a6d00")
             elif ready and self.store.sync_connected:
                 pending = self.store.sync_pending
-                self.todo_status_var.set("Test sync: changes pending" if pending else "Test sync: saved locally")
+                label = "Private sync" if self.store.private_library else "Test sync"
+                detail = "changes pending" if pending else "saved locally"
+                if self.store.remote_recovery:
+                    detail = "timer recovery pending"
+                self.todo_status_var.set(f"{label}: {detail}")
                 self.todo_status_tooltip.set_text(f"{path}\nLast manual sync: {self.store.last_sync} UTC")
                 self.todo_status_label.configure(foreground="#8a6d00" if pending else "#526270")
             else:
@@ -5581,7 +5806,7 @@ class TodoTimerApp:
         try:
             if self.migration_blocked or (
                 self.config.sqlite_file and (
-                    not isinstance(self.store, SQLiteStore) or self.store.pending
+                    not isinstance(self.store, SQLiteStore) or self.store.pending or self.store.waiting_for_importer
                     or self.config.pending_migration
                 )
             ):

@@ -18,6 +18,8 @@ from firebase_admin import auth, firestore, get_app
 from werkzeug.serving import make_server
 
 from todo_account import AccountClient, AccountError
+from todo_core import AppConfig, TodoStore, format_timestamp
+from todo_enrollment import activate_import, join_library, prepare_import, publish_import
 from todo_library import open_library
 from todo_sync import apply_sync, prepare_sync
 from . import admin
@@ -210,3 +212,98 @@ class AccountServiceTest(unittest.TestCase):
                 self.client.sync(owner, batch)
         self.operator("reactivate", owner.uid)
         self.assertEqual(self.client.sync(second, pull)["cursor"], 2)
+
+    def test_two_stale_imports_race_then_join_one_private_library(self):
+        _, code = admin.issue_code(self.db, self.email, 1)
+        owner = self.client.check_access(self.account, code)
+        second = self.client.sign_in(self.email, self.password)
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        devices = []
+        for name, account in (("desktop", owner), ("laptop", second)):
+            todo = root / f"{name}.txt"
+            todo.write_text(f"From {name} tid:t spent:01:00:00\n")
+            archive = root / f"{name}-archive.txt"
+            archive.write_text("x 2026-01-01 Done tid:a spent:00:15:00\n")
+            store = TodoStore()
+            store.load(todo)
+            config = AppConfig(last_file=str(todo), archive_file=str(archive))
+            journal, _ = prepare_import(store, root / f"{name}.sqlite3", config, self.client, account)
+            devices.append((journal, account))
+        ready = Barrier(2)
+
+        def claim(device):
+            journal, account = device
+            ready.wait(timeout=5)
+            try:
+                return self.client.sync(account, {"action": "claim", "manifest": journal["manifest"]},
+                                        private=True)
+            except AccountError as exc:
+                self.assertIn("changed", str(exc))
+                return None
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            results = list(workers.map(claim, devices))
+        self.assertEqual(results.count(None), 1)
+        loser = results.index(None)
+        journal, importer = devices[1 - loser]
+        other = devices[loser][1]
+        state = self.client.sync(other, {"action": "status"}, private=True)
+        self.assertEqual(state["state"], "preparing")
+        self.assertNotIn("history", state)
+        with self.assertRaisesRegex(AccountError, "changed"):
+            publish_import(devices[loser][0], self.client, other)
+        published = publish_import(journal, self.client, importer)
+        self.assertEqual(publish_import(journal, self.client, importer), published)
+        desktop = open_library(activate_import(journal, published))
+        laptop = open_library(join_library(root / "joined.sqlite3", published, self.client, other))
+        self.assertEqual(laptop.sessions.library_id, desktop.sessions.library_id)
+        self.assertEqual(laptop.get_by_id("t").description, desktop.get_by_id("t").description)
+        self.assertEqual(laptop.get_by_id("t").time_spent_seconds, 3600)
+        self.assertEqual([item.time_spent_seconds for item in laptop.archived_items()], [900])
+        self.assertEqual(self.client.sync(other, {"action": "status"}, private=True), published)
+        self.operator("suspend", owner.uid)
+        with self.assertRaisesRegex(AccountError, "access denied"):
+            self.client.sync(other, {"action": "status"}, private=True)
+
+    def test_cancelled_attempt_is_fenced_and_takeover_credits_one_interval(self):
+        _, code = admin.issue_code(self.db, self.email, 1)
+        owner = self.client.check_access(self.account, code)
+        other = self.client.sign_in(self.email, self.password)
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        todo = root / "active.txt"
+        close = datetime.now().astimezone().replace(microsecond=0) - timedelta(minutes=1)
+        todo.write_text(f"Work tid:t active:{format_timestamp(close - timedelta(minutes=5))}\n")
+        store = TodoStore()
+        store.load(todo)
+        settings = AppConfig(last_closed_at=format_timestamp(close))
+        old, _ = prepare_import(store, root / "old.sqlite3", settings, self.client, owner)
+        claim = {"action": "claim", "manifest": old["manifest"]}
+        self.client.sync(owner, claim, private=True)
+        cancel = {"action": "cancel", "attempt": old["manifest"]["attempt"]}
+        self.assertEqual(self.client.sync(owner, cancel, private=True), {"state": "absent"})
+        with self.assertRaisesRegex(AccountError, "changed"):
+            self.client.sync(owner, claim, private=True)
+        journal, _ = prepare_import(store, root / "fresh.sqlite3", settings, self.client, owner)
+        slot = publish_import(journal, self.client, owner)
+        self.assertEqual(slot["state"], "published")
+        self.assertIsNotNone(slot["pending_session"])
+        device = open_library(join_library(root / "second.sqlite3", slot, self.client, other))
+        self.assertTrue(device.waiting_for_importer)
+        action = {"action": "recover", "library": device.sessions.library_id,
+                  "session": device.remote_recovery}
+        for _ in range(2):
+            self.client.sync(other, action, private=True)
+        request = prepare_sync(device, self.client, other)
+        data = {"action": "sync", "library": device.sessions.library_id, "batch": request.batch}
+        apply_sync(device, request, self.client.sync(other, data, private=True))
+        self.assertEqual(device.get_by_id("t").time_spent_seconds, 300)
+        self.assertFalse(device.waiting_for_importer)
+        empty = {"operation": "e" * 32, "changes": [], "cursor": 0}
+        self.assertEqual(self.client.sync(other, empty), {"cursor": 0, "batches": []})
+        with self.assertRaisesRegex(AccountError, "changed"):
+            self.client.sync(owner, {"action": "cancel", "attempt": journal["manifest"]["attempt"]},
+                             private=True)
