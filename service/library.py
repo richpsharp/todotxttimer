@@ -1,5 +1,6 @@
 """One authenticated private library slot per account, separate from test sync."""
 
+from collections import Counter
 import json
 import re
 
@@ -8,7 +9,7 @@ from todo_core import format_timestamp
 from todo_sessions import recorded_time
 
 
-def library_request(transaction, owner, data: dict) -> dict:
+def library_request(transaction, owner, data: dict, *, usage: Counter | None = None) -> dict:
     """Read, reserve, publish or exchange one account's library atomically.
 
     Args:
@@ -16,6 +17,8 @@ def library_request(transaction, owner, data: dict) -> dict:
         owner: Account document derived from the verified token.
         data: Action and arguments. A claim describes a frozen snapshot; publish
             supplies that same attempt and batch. Sync takes a library ID and batch.
+        usage: Optional request-local counts of document read attempts and
+            writes or deletes staged by this transaction. No record contents.
 
     Returns:
         Slot state and non-secret manifest, or an ordered sync response. Never
@@ -23,6 +26,9 @@ def library_request(transaction, owner, data: dict) -> dict:
     """
     ref = owner.collection("libraries").document("private")
     action = data["action"]
+    if usage is None:
+        usage = Counter()
+    usage["read_attempts"] += 1
     if action == "claim":
         # A create-only write avoids two readers trying to upgrade locks on
         # the absent slot. The API handles AlreadyExists in a fresh transaction.
@@ -32,6 +38,7 @@ def library_request(transaction, owner, data: dict) -> dict:
             raise SyncConflict("Cancelled import.")
         slot = {"state": "preparing", "manifest": manifest}
         transaction.create(ref, slot)
+        usage["writes"] += 1
         return slot
     snapshot = ref.get(transaction=transaction)
     slot = snapshot.to_dict() if snapshot.exists else {"state": "absent"}
@@ -43,7 +50,9 @@ def library_request(transaction, owner, data: dict) -> dict:
             if slot["state"] != "preparing" or slot["manifest"]["attempt"] != data["attempt"]:
                 raise SyncConflict("A different or published import cannot be cancelled.")
             transaction.delete(ref)
+            usage["deletes"] += 1
         transaction.set(ref.collection("cancelled").document(data["attempt"]), {"cancelled": True})
+        usage["writes"] += 1
         return {"state": "absent"}
     if slot["state"] == "absent":
         raise SyncConflict("No private library.")
@@ -64,6 +73,7 @@ def library_request(transaction, owner, data: dict) -> dict:
             ]}
             exchange(history, batch)
             transaction.update(ref, {"history": json.dumps(history), "pending_session": None})
+            usage["writes"] += 1
         return {"pending_session": None}
     if action == "sync":
         if slot["state"] != "published" or data["library"] != manifest["library"]:
@@ -106,6 +116,7 @@ def library_request(transaction, owner, data: dict) -> dict:
                     raise SyncConflict("Finish timer recovery on the importing computer first.")
             slot["pending_session"] = None
             transaction.update(ref, {"history": json.dumps(history), "pending_session": None})
+            usage["writes"] += 1
         return {**result, "pending_session": slot["pending_session"]}
 
     if data["attempt"] != manifest["attempt"]:
@@ -123,6 +134,7 @@ def library_request(transaction, owner, data: dict) -> dict:
         exchange(history, batch)
         slot.update(state="published", pending_session=manifest["pending_session"])
         transaction.set(ref, {**slot, "history": json.dumps(history)})
+        usage["writes"] += 1
     return slot
 
 

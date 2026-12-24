@@ -1,9 +1,11 @@
 """Trusted HTTP boundary for the TodoTimerTXT account and private sync pilots."""
 
+from collections import Counter
 import json
+import os
 
 from firebase_admin import auth, exceptions, firestore
-from flask import Flask, g, request
+from flask import Flask, current_app, g, request
 from google.api_core.exceptions import AlreadyExists, GoogleAPICallError
 
 from todo_sync_protocol import MAX_HISTORY_BYTES, SyncConflict, exchange, validate_batch
@@ -23,9 +25,18 @@ def _sync_private(transaction, owner, batch: dict, *, private: bool) -> dict:
     Returns:
         The accepted cursor and batches since the caller's cursor.
     """
+    if private:
+        # A retry performs more reads, but only the final transaction commits.
+        g.usage["read_attempts"] += 1
+        g.usage["writes"] = g.usage["deletes"] = 0
     require_access(owner.get(transaction=transaction))
     if private:
-        return library_request(transaction, owner, batch)
+        if current_app.config["PAUSE_IMPORTS"] and batch["action"] == "claim":
+            slot = library_request(transaction, owner, {"action": "status"}, usage=g.usage)
+            if slot.get("manifest") != batch["manifest"]:
+                raise AccessDenied("upgrades_paused")
+            return slot
+        return library_request(transaction, owner, batch, usage=g.usage)
     pilot = owner.collection("pilots").document("manual-v1")
     snapshot = pilot.get(transaction=transaction)
     history = json.loads(snapshot.get("history")) if snapshot.exists else []
@@ -45,11 +56,25 @@ def create_app() -> Flask:
     """
     server = Flask(__name__)
     server.config["MAX_CONTENT_LENGTH"] = 2048
+    server.config["PAUSE_IMPORTS"] = os.environ.get("TODOTIMER_UPGRADE_MODE") == "paused"
+    server.config["PILOT_USAGE"] = os.environ.get("TODOTIMER_PILOT_USAGE") == "1"
+    if server.config["PILOT_USAGE"]:
+        server.logger.setLevel("INFO")
     firebase, db = connect()
 
     @server.after_request
     def no_cache(response):
         response.headers["Cache-Control"] = "no-store"
+        if server.config["PILOT_USAGE"] and "library_action" in g:
+            # Only enum labels and counters, never URLs, headers or record data.
+            server.logger.info("private_usage %s", json.dumps({
+                "action": g.library_action, "status": response.status_code,
+                "request_bytes": request.content_length or 0,
+                "response_bytes": response.calculate_content_length(),
+                "read_attempts": g.usage["read_attempts"],
+                "writes": g.usage["writes"] if response.status_code == 200 else 0,
+                "deletes": g.usage["deletes"] if response.status_code == 200 else 0,
+            }))
         return response
 
     @server.errorhandler(exceptions.FirebaseError)
@@ -108,6 +133,9 @@ def create_app() -> Flask:
             validate(batch)
         except (ValueError, OSError, OverflowError, RecursionError):
             return {"error": "invalid_request"}, 400
+        if private:
+            g.library_action = batch["action"]
+            g.usage = Counter()
         try:
             process = firestore.transactional(_sync_private)
             try:
