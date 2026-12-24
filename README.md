@@ -115,9 +115,11 @@ Settings live in `TodoTimerTXT/config.json` under the application data or config
 
 On configured installations, **Tools → Sync account** signs into the
 [account pilot](docs/account-pilot.md). Sign-in alone never uploads your
-list. **Tools → Sync now** is a [manual test with disposable data](docs/manual-sync.md)
-that requires an empty local list and confirmation. Existing lists and
-text files are not enrolled. Normal desktop use requires no account,
+list. **Tools → Connect private library** previews an existing list for
+[coordinated upgrade or connection](docs/private-upgrade.md). **Tools →
+Sync now** exchanges changes manually. On an empty, unconnected list, that
+second command still offers the separate [disposable test](docs/manual-sync.md).
+Use copies only for both pilots. Normal desktop use requires no account,
 Firebase packages or Java.
 
 ## Protected lists

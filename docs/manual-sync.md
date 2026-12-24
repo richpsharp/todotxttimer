@@ -2,8 +2,9 @@
 
 Use **disposable data only**. This pilot connects a new empty local list to
 one private test history per activated account. Sign-in alone never connects
-a list. Your normal text files, upgrades and existing populated lists cannot
-be enrolled. There is no background sync, production deployment or sharing.
+a list. Existing populated lists cannot enter this disposable history.
+For a **separate** private upgrade, see [step 9](private-upgrade.md).
+There is no background sync, production deployment or sharing.
 
 ## Try two desktops on one Windows computer
 

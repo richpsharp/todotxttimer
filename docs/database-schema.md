@@ -7,7 +7,7 @@
 The [command-line tool](../README.md#try-sqlite-import-and-export) creates
 one database per import. [The schema](../todo_sqlite.py) uses
 `PRAGMA user_version = 1` by default. Read-only export understands versions
-1 through 4. The desktop app upgrades version 2 and 3 libraries to version 4.
+1 through 5. The desktop app upgrades version 2 and 3 libraries to version 4.
 
 - `tasks.id` is an internal UUID. `tid` is the unique text ID across both
   files, assigned once on import when absent. `archived` and `line_number`
@@ -105,6 +105,16 @@ deadline. The display compares open tasks with the computer's local date.
   Text export keeps inline labels but cannot carry tag identities or due
   dates. A database backup preserves both.
 
+## Version 5: enrolled private lists
+
+Only [explicitly connected private lists](private-upgrade.md) use version 5.
+The account-wide ID is stored in `desktop_library` and `private_library`.
+Each installation keeps its own `local_identity`. The new table stores the
+pending imported session ID until recovery is confirmed. The manual
+`sync_pilot` binding, cursor, frozen request and `sync_outbox` are local to
+each device. The version keeps older clients from uploading these records
+to the unrelated disposable pilot. Unconnected local lists stay at version 4.
+
 The following sections describe the target model, including future
 [roadmap steps](implementation-roadmap.md) for sync.
 
@@ -184,7 +194,7 @@ work. Correcting history must leave an audit trail and no negative totals.
 ## Backup and restore
 
 [Step 4](migration.md#local-upgrade-rehearsal-step-4) provides manual
-backup and restore for versions 1 through 4. A library created by staging also
+backup and restore for versions 1 through 5. A library created by staging also
 stores its local attempt ID in `local_import`. This identifies a retry, not
 an account or permission to sync.
 

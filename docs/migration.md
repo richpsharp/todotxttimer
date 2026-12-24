@@ -104,7 +104,8 @@ To test on a **disposable list**:
 The checks cannot lock out another computer or make two file replacements
 atomic. A delayed marker or one arriving after the final check can still
 leave divergent copies. Keep the originals and review recovery copies
-before combining work. The cloud connection flow below is still planned.
+before combining work. See [the step 9 pilot](private-upgrade.md) for the
+implemented subset of the cloud connection design below.
 
 ## Local upgrade rehearsal (step 4)
 
