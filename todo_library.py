@@ -16,7 +16,7 @@ from todo_core import (
     TodoFormatError, TodoItem, TodoStore, _atomic_write, format_timestamp, parse_timestamp,
 )
 from todo_sessions import (
-    DESKTOP_VERSION, DESKTOP_VERSIONS, SESSION_SCHEMA, SESSION_VERSION, SessionStore,
+    DESKTOP_VERSION, DESKTOP_VERSIONS, PRIVATE_VERSION, SESSION_SCHEMA, SESSION_VERSION, SessionStore,
 )
 from todo_sqlite import SCHEMA
 from todo_upgrade import _check_sidecars, _publish, _verify_sources, copy_database, verify_database
@@ -78,14 +78,14 @@ def open_library(path: Path, *, create: bool = False, expected_id: str = "") -> 
                     raise TodoFormatError("A different library is now at this path.")
             elif version != SESSION_VERSION or expected_id:
                 raise TodoFormatError("Open a desktop library or a version 2 session database.")
-        if version != DESKTOP_VERSION:
+        if version < DESKTOP_VERSION:
             stamp = datetime.now().strftime("%Y_%m_%d_%H_%M_%S")
             copy_database(
                 path, path.with_name(f"{path.stem}_before_desktop_v{DESKTOP_VERSION}_{stamp}.sqlite3"),
                 expected_library=(identity, revision) if version in DESKTOP_VERSIONS else None,
             )
 
-    if version != DESKTOP_VERSION:
+    if create or version < DESKTOP_VERSION:
         with TemporaryDirectory(dir=path.parent) as folder:
             target = Path(folder) / "new.sqlite3" if create else path
             if create:
@@ -143,12 +143,14 @@ def open_library(path: Path, *, create: bool = False, expected_id: str = "") -> 
     return SQLiteStore(path, identity, revision)
 
 
-def mark_converted_list(database: Path) -> None:
-    """Publish only a matching local migration marker, including on a retry.
+def mark_converted_list(database: Path, *, synced: bool = False, enrolling: bool = False) -> None:
+    """Publish only a matching migration marker, including on a retry.
 
     Args:
         database: Promoted library identified by the adjacent upgrade journal.
             Neither absolute paths nor settings are copied to the marker.
+        synced: The service has confirmed this library's publication.
+        enrolling: Upgrade an existing local marker without reopening old text.
     """
     journal = database.with_name(database.name + ".upgrade")
     manifest = json.loads((journal / "manifest.json").read_text(encoding="utf-8"))
@@ -164,8 +166,20 @@ def mark_converted_list(database: Path) -> None:
         "todo_sha256": sources["todo"]["sha256"],
         "archive_sha256": sources["archive"]["sha256"] if sources["archive"] else None,
     }
-    if marker.exists() and json.loads(marker.read_text(encoding="utf-8")) == content:
+    if marker.exists():
+        previous = json.loads(marker.read_text(encoding="utf-8"))
+        if previous == dict(content, mode="synced" if synced else "local"):
+            return
+        if not enrolling or not synced or previous != content:
+            raise TodoFormatError("An unrelated migration marker exists. Review it before continuing.")
+        _atomic_write(marker, json.dumps(dict(content, mode="synced"), indent=2))
         return
+    if enrolling:
+        # The original directory may no longer exist. Do not recreate it or
+        # attach a marker to an unverified replacement file.
+        return
+    if synced:
+        content["mode"] = "synced"
     _verify_sources(journal, manifest)
     with TemporaryDirectory(dir=todo.parent) as folder:
         temporary = Path(folder) / "marker.json"
@@ -287,6 +301,14 @@ class SQLiteStore(TodoStore):
             ).fetchone())
             self.sync_pending = False
             self.last_sync = None
+            self.private_library = db.execute("PRAGMA user_version").fetchone()[0] == PRIVATE_VERSION
+            self.remote_recovery = None
+            self.waiting_for_importer = False
+            if self.private_library:
+                self.remote_recovery = db.execute("SELECT pending_session FROM private_library").fetchone()[0]
+                self.waiting_for_importer = bool(self.remote_recovery and not db.execute(
+                    "SELECT 1 FROM work_sessions WHERE id=?", (self.remote_recovery,)
+                ).fetchone())
             if self.sync_connected:
                 self.last_sync, pending = db.execute(
                     "SELECT last_sync, EXISTS(SELECT 1 FROM sync_outbox) FROM sync_pilot"
