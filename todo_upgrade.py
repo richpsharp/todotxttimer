@@ -19,7 +19,8 @@ from todo_core import (
     AppConfig, TodoFormatError, TodoStore, check_legacy_file, format_timestamp, parse_timestamp,
 )
 from todo_sessions import (
-    DESKTOP_VERSION, DESKTOP_VERSIONS, PRIVATE_VERSION, SESSION_VERSION, SESSION_VERSIONS, recorded_time,
+    DESKTOP_VERSION, DESKTOP_VERSIONS, MANUAL_PRIVATE_VERSION, PRIVATE_VERSION,
+    SESSION_VERSION, SESSION_VERSIONS, recorded_time,
 )
 from todo_sqlite import SCHEMA_VERSION, import_files
 
@@ -69,10 +70,13 @@ def verify_database(db: sqlite3.Connection) -> int:
                          t.completed, t.creation_date, t.completion_date, t.opening_seconds,
                          t.last_worked_at, t.active_since
                   FROM tasks t LIMIT 0""")
-    if version == PRIVATE_VERSION:
+    if version >= MANUAL_PRIVATE_VERSION:
         if not db.execute("""SELECT 1 FROM private_library p, sync_pilot s, desktop_library d
             WHERE p.library=d.id AND s.applying=0 AND s.uid != '' AND s.service != ''""").fetchone():
             raise TodoFormatError("Missing private library binding.")
+    if version == PRIVATE_VERSION:
+        db.execute("SELECT id, task_id, kind, detail, reviewed FROM sync_review LIMIT 0")
+        db.execute("SELECT background FROM private_library LIMIT 0")
     if version >= DESKTOP_VERSION:
         db.execute("""SELECT t.due_date, tags.name, tags.name_key, tags.scope
                       FROM tasks t JOIN task_tags link ON link.task_id=t.id
@@ -149,6 +153,8 @@ def copy_database(
                 original.backup(copy)
                 if restore and version in SESSION_VERSIONS:
                     copy.execute("UPDATE local_identity SET device_id=?", (uuid.uuid4().hex,))
+                    if version == PRIVATE_VERSION:
+                        copy.execute("UPDATE private_library SET background=0")
         with closing(sqlite3.connect(temporary.resolve().as_uri() + "?mode=ro", uri=True)) as copy:
             verify_database(copy)
         _check_sidecars(destination)

@@ -114,11 +114,15 @@ x 2026-04-25 2026-04-23 Send invoice +client tid:invoice-1
 Settings live in `TodoTimerTXT/config.json` under the application data or configuration directory. The app keeps a full copy of each opened list under `TodoTimerTXT/todo_shadows/` to compare changes between launches. These files may contain private task text. An unreadable settings file is backed up before a replacement is written.
 
 On configured installations, **Tools → Sync account** signs into the
-[account pilot](docs/account-pilot.md). Sign-in alone never uploads your
+[account pilot](docs/account-pilot.md). Sign-in alone never enrolls your
 list. **Tools → Connect private library** previews an existing list for
 [coordinated upgrade or connection](docs/private-upgrade.md). **Tools →
 Sync now** exchanges changes manually. On an empty, unconnected list, that
-second command still offers the separate [disposable test](docs/manual-sync.md).
+command still offers the separate [disposable test](docs/manual-sync.md).
+On a private list, **Tools → Background sync** opts this computer into
+[automatic exchange and offline reconciliation](docs/offline-sync.md)
+while signed in. Deletions propagate even in manual mode. Use **Tools →
+Review sync changes** for competing descriptions and work set aside locally.
 Use copies only for both pilots. Normal desktop use requires no account,
 Firebase packages or Java.
 

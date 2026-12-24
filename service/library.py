@@ -70,6 +70,29 @@ def library_request(transaction, owner, data: dict) -> dict:
             raise SyncConflict("No matching published library.")
         batch = data["batch"]
         before = len(history)
+        cursor = batch["cursor"]
+        if batch["changes"] and cursor < before:
+            # Do not commit a stale snapshot. Supply the common ancestors from
+            # the authenticated log, not the other device's cumulative totals.
+            # A lost receipt must still match the original upload exactly.
+            accepted = next((index for index, entry in enumerate(history)
+                             if entry["operation"] == batch["operation"]), None)
+            if accepted is not None and history[accepted] != batch:
+                raise SyncConflict("Operation ID reused with different contents.")
+            # Version 5 could accept an upload behind *unrelated* changes.
+            # Return that receipt too, but never acknowledge a later operation.
+            end = before if accepted is None else accepted + 1
+            suffix = history[cursor:end]
+            if accepted == cursor:
+                return {"cursor": end, "batches": suffix, "pending_session": slot["pending_session"]}
+            changed = {change["row"]["id"] for change in batch["changes"] if change["kind"] == "tasks"}
+            changed.update(change["row"]["id"] for entry in suffix for change in entry["changes"]
+                           if change["kind"] == "tasks")
+            ancestors = {change["row"]["id"]: change["row"] for entry in history[:cursor]
+                         for change in entry["changes"]
+                         if change["kind"] == "tasks" and change["row"]["id"] in changed}
+            return {"cursor": end, "batches": suffix, "ancestors": list(ancestors.values()),
+                    "pending_session": slot["pending_session"]}
         result = exchange(history, batch)
         if len(history) != before:
             if slot["pending_session"]:
@@ -143,4 +166,5 @@ def validate_library_request(data: dict) -> None:
             if not isinstance(fields[name], str) or not ID.fullmatch(fields[name]):
                 raise ValueError("Invalid migration identity.")
     if "batch" in data:
-        validate_batch(data["batch"], initial=data["action"] == "publish")
+        validate_batch(data["batch"], initial=data["action"] == "publish",
+                       private=data["action"] == "sync")

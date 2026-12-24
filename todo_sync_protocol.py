@@ -1,4 +1,4 @@
-"""Shared, bounded wire format for the disposable private sync pilot."""
+"""Shared, bounded wire format for the test list and private library."""
 
 from collections import defaultdict
 from datetime import date
@@ -33,18 +33,25 @@ def import_digest(batch: dict) -> str:
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
-def validate_batch(batch: dict, *, initial: bool = False) -> None:
+def validate_batch(batch: dict, *, initial: bool = False, private: bool = False) -> None:
     """Validate an untrusted request or returned change batch.
 
     Args:
         batch: Operation UUID, integer base cursor and ordered list of
             {kind, row} changes. Rows contain exactly the fields above.
         initial: Allow the opening-day attribution only on a migration snapshot.
+        private: Accept device attribution and terminal task tombstones on
+            enrolled libraries. Earlier receipts have no device field.
 
     Raises:
         ValueError: Invalid identifiers, field types, dates or time records.
     """
-    if (not isinstance(batch, dict) or batch.keys() != {"operation", "cursor", "changes"}
+    keys = {"operation", "cursor", "changes"}
+    if private and isinstance(batch, dict) and "device" in batch:
+        keys.add("device")
+        if not isinstance(batch["device"], str) or not ID.fullmatch(batch["device"]):
+            raise ValueError("Invalid sync device.")
+    if (not isinstance(batch, dict) or batch.keys() != keys
             or not isinstance(batch["operation"], str) or not ID.fullmatch(batch["operation"])
             or type(batch["cursor"]) is not int or batch["cursor"] < 0
             or not isinstance(batch["changes"], list)):
@@ -54,6 +61,13 @@ def validate_batch(batch: dict, *, initial: bool = False) -> None:
         if not isinstance(change, dict) or change.keys() != {"kind", "row"}:
             raise ValueError("Invalid change.")
         kind, row = change["kind"], change["row"]
+        if private and kind == "tombstones":
+            if (not isinstance(row, dict) or row.keys() != {"id"}
+                    or not isinstance(row["id"], str) or not ID.fullmatch(row["id"])
+                    or (kind, row["id"]) in seen):
+                raise ValueError("Invalid deletion.")
+            seen.add((kind, row["id"]))
+            continue
         if initial and kind == "opening_days":
             if (not isinstance(row, dict) or row.keys() != {"task_id", "day", "seconds"}
                     or not isinstance(row["task_id"], str) or not ID.fullmatch(row["task_id"])
@@ -129,7 +143,7 @@ def exchange(history: list[dict], batch: dict) -> dict:
     balances = defaultdict(int)
     intervals = []
     records = set()
-    changed = set()
+    changed, deleted = set(), set()
     for revision, entry in enumerate([*history, batch], start=1):
         incoming = revision > len(history)
         if not incoming and entry["operation"] == batch["operation"]:
@@ -144,6 +158,12 @@ def exchange(history: list[dict], batch: dict) -> dict:
                     raise SyncConflict("Opening-day seconds do not match a task balance.")
                 continue
             identity = row["id"]
+            if kind == "tombstones":
+                # A task created and deleted offline need never send its text.
+                deleted.add(identity)
+                continue
+            if (identity if kind == "tasks" else row["task_id"]) in deleted:
+                raise SyncConflict("This task was deleted.")
             if kind == "tasks":
                 if incoming and identity in changed:
                     raise SyncConflict("Both devices edited the same task.")

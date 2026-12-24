@@ -185,6 +185,14 @@ class TodoItem:
             self.task_id = validate_task_id(self.id)
         return self.task_id
 
+    def validate_description(self) -> None:
+        """Reject edits that would turn part of the description into todo.txt metadata."""
+        if parse_todo_line(serialize_todo_line(self)).description != self.description:
+            raise TodoFormatError(
+                "The description contains reserved todo.txt fields. "
+                "Reword it to keep those fields as text."
+            )
+
     @property
     def legacy_time_key(self) -> str:
         """Return the date/description key used for daily time before persisted IDs."""
@@ -750,12 +758,7 @@ class TodoStore:
                 raise AttributeError(key)
         validated = replace(item, **changes)
         if "description" in changes:
-            parsed = parse_todo_line(serialize_todo_line(validated))
-            if parsed.description != validated.description:
-                raise TodoFormatError(
-                    "The description contains reserved todo.txt fields. "
-                    "Reword it to keep those fields as text."
-                )
+            validated.validate_description()
         item.set_todo_tid_if_missing()
         for key in changes:
             setattr(item, key, getattr(validated, key))

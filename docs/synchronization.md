@@ -7,7 +7,8 @@
 
 See the [account pilot](account-pilot.md) for step 7 and the
 [two-device walkthrough](manual-sync.md) for step 8. [Step 9](private-upgrade.md)
-adds a separate account library. Both use bounded histories, not the
+adds a separate account library. [Step 10](offline-sync.md) adds reconciliation
+and optional background sync only for that library. Both use bounded histories, not the
 production layout proposed below.
 
 An account identifies a person. An activation key enables sync for that

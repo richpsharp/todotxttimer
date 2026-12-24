@@ -14,9 +14,11 @@ import uuid
 
 from todo_core import (
     TodoFormatError, TodoItem, TodoStore, _atomic_write, format_timestamp, parse_timestamp,
+    split_task_description_tags,
 )
 from todo_sessions import (
-    DESKTOP_VERSION, DESKTOP_VERSIONS, PRIVATE_VERSION, SESSION_SCHEMA, SESSION_VERSION, SessionStore,
+    DESKTOP_VERSION, DESKTOP_VERSIONS, MANUAL_PRIVATE_VERSION, PRIVATE_VERSION,
+    SESSION_SCHEMA, SESSION_VERSION, SessionStore,
 )
 from todo_sqlite import SCHEMA
 from todo_upgrade import _check_sidecars, _publish, _verify_sources, copy_database, verify_database
@@ -42,6 +44,29 @@ def _link_private_tag(db: sqlite3.Connection, task_id: str, label: str) -> None:
            ON CONFLICT(task_id, tag_id) DO NOTHING""",
         (task_id, key),
     )
+
+
+def index_private_tags(db: sqlite3.Connection, task_id: str, description: str) -> None:
+    """Replace the private tag links for a task UUID after a description change."""
+    db.execute("DELETE FROM task_tags WHERE task_id=?", (task_id,))
+    for label in dict.fromkeys(split_task_description_tags(description)[1]):
+        _link_private_tag(db, task_id, label)
+
+
+def install_private_review(db: sqlite3.Connection) -> None:
+    """Upgrade a bound private list in place, leaving earlier requests intact.
+
+    Args:
+        db: Connection inside enrollment or a backed-up version 5 upgrade.
+            Review details are local JSON, never rows to upload.
+    """
+    db.execute("DROP TRIGGER pilot_no_deletion")
+    db.execute("ALTER TABLE private_library ADD COLUMN background INTEGER NOT NULL DEFAULT 0")
+    db.execute("""CREATE TABLE sync_review (
+        id INTEGER PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id),
+        kind TEXT NOT NULL, detail TEXT NOT NULL, reviewed INTEGER NOT NULL DEFAULT 0
+    )""")
+    db.execute(f"PRAGMA user_version={PRIVATE_VERSION}")
 
 
 def open_library(path: Path, *, create: bool = False, expected_id: str = "") -> SQLiteStore:
@@ -78,12 +103,23 @@ def open_library(path: Path, *, create: bool = False, expected_id: str = "") -> 
                     raise TodoFormatError("A different library is now at this path.")
             elif version != SESSION_VERSION or expected_id:
                 raise TodoFormatError("Open a desktop library or a version 2 session database.")
-        if version < DESKTOP_VERSION:
+        if version < DESKTOP_VERSION or version == MANUAL_PRIVATE_VERSION:
+            target_version = PRIVATE_VERSION if version == MANUAL_PRIVATE_VERSION else DESKTOP_VERSION
             stamp = datetime.now().strftime("%Y_%m_%d_%H_%M_%S")
             copy_database(
-                path, path.with_name(f"{path.stem}_before_desktop_v{DESKTOP_VERSION}_{stamp}.sqlite3"),
+                path, path.with_name(f"{path.stem}_before_desktop_v{target_version}_{stamp}.sqlite3"),
                 expected_library=(identity, revision) if version in DESKTOP_VERSIONS else None,
             )
+        if version == MANUAL_PRIVATE_VERSION:
+            with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                if (verify_database(db) != version or db.execute(
+                        "SELECT id, revision FROM desktop_library").fetchone() != (identity, revision)):
+                    raise TodoFormatError("Library changed during upgrade. Reopen it.")
+                install_private_review(db)
+                db.execute("UPDATE desktop_library SET revision=revision+1")
+                revision += 1
+                verify_database(db)
 
     if create or version < DESKTOP_VERSION:
         with TemporaryDirectory(dir=path.parent) as folder:
@@ -204,6 +240,10 @@ class SQLiteStore(TodoStore):
         self.backed_up_revision = -1
         self.next_backup_check = datetime.min
         self.backup_error = ""
+        self.sync_message = ""
+        self.next_sync = 0.0
+        self.retry_delay = 0
+        self.waiting_for_timer = False
         self.reload()
 
     def back_up_changes(self, now: datetime, *, final: bool = False) -> None:
@@ -304,8 +344,13 @@ class SQLiteStore(TodoStore):
             self.private_library = db.execute("PRAGMA user_version").fetchone()[0] == PRIVATE_VERSION
             self.remote_recovery = None
             self.waiting_for_importer = False
+            self.background_sync = False
+            self.review_count = 0
             if self.private_library:
-                self.remote_recovery = db.execute("SELECT pending_session FROM private_library").fetchone()[0]
+                self.remote_recovery, self.background_sync = db.execute(
+                    "SELECT pending_session, background FROM private_library").fetchone()
+                self.review_count = db.execute(
+                    "SELECT COUNT(*) FROM sync_review WHERE NOT reviewed").fetchone()[0]
                 self.waiting_for_importer = bool(self.remote_recovery and not db.execute(
                     "SELECT 1 FROM work_sessions WHERE id=?", (self.remote_recovery,)
                 ).fetchone())
@@ -361,6 +406,8 @@ class SQLiteStore(TodoStore):
         items = {item.id: item for item in self.items}
         removed = self._saved.keys() - items.keys()
         with self._write() as db:
+            if removed and self.remote_recovery:
+                raise TodoFormatError("Sync the imported timer decision before deleting tasks.")
             if stop or any(
                 task.timer_started_at and (tid in removed or items[tid].completed)
                 for tid, task in self._saved.items()
@@ -372,6 +419,8 @@ class SQLiteStore(TodoStore):
                 if self._saved.get(tid) == item:
                     continue
                 if tid == restore_tid:
+                    if self.private_library:
+                        raise TodoFormatError("A synced deletion cannot be undone. Create a new task.")
                     restored = db.execute("UPDATE tasks SET deleted=0 WHERE tid=? AND deleted", (tid,))
                     if not restored.rowcount:
                         raise TodoFormatError("This task can no longer be restored.")
@@ -398,11 +447,33 @@ class SQLiteStore(TodoStore):
                 )
                 if tid not in self._saved or item.description != self._saved[tid].description:
                     task_id = db.execute("SELECT id FROM tasks WHERE tid=?", (tid,)).fetchone()[0]
-                    db.execute("DELETE FROM task_tags WHERE task_id=?", (task_id,))
-                    for label in dict.fromkeys(item.projects):
-                        _link_private_tag(db, task_id, label)
+                    index_private_tags(db, task_id, item.description)
             if start_tid:
                 self.sessions.start(start_tid, at, transfer_seconds=transfer_seconds)
+
+    def save_sync_review(self, review_id: int, description: str) -> None:
+        """Acknowledge a local review and queue any reviewed text atomically.
+
+        Args:
+            review_id: Unresolved sync_review.id on this computer.
+            description: Edited task text, or an empty string to acknowledge
+                a read-only decision. A tombstone can never be reversed here.
+        """
+        with self._write() as db:
+            row = db.execute("""SELECT r.kind, r.task_id, t.tid, t.deleted, t.description
+                FROM sync_review r JOIN tasks t ON t.id=r.task_id
+                WHERE r.id=? AND NOT r.reviewed""", (review_id,)).fetchone()
+            if not row:
+                raise TodoFormatError("This review has already been handled.")
+            if row["kind"] == "description" and not row["deleted"]:
+                task = TodoItem(task_id=row["tid"], description=description)
+                if not task.description:
+                    raise TodoFormatError("Enter a task description.")
+                task.validate_description()
+                if task.description != row["description"]:
+                    db.execute("UPDATE tasks SET description=? WHERE id=?", (task.description, row["task_id"]))
+                    index_private_tags(db, row["task_id"], task.description)
+            db.execute("UPDATE sync_review SET reviewed=1 WHERE id=?", (review_id,))
 
     def archive_completed(self, archive_path=None) -> int:
         """Move completed rows to the end of the database archive in one transaction."""

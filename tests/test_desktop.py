@@ -11,10 +11,12 @@ from tkinter import font as tkfont
 import unittest
 from unittest.mock import Mock, patch
 
-from todo_account import Account, AccountError
+from todo_account import Account, AccountError, SignInRequired
 from todo_core import TodoStore, format_timestamp
+from todo_enrollment import join_library
 from todo_library import SQLiteStore, open_library
 from todo_report import report_tasks_in_range
+from todo_sync import apply_sync, prepare_sync
 from todo_sync_protocol import exchange
 from tests.test_enrollment import MemoryService
 
@@ -58,6 +60,109 @@ class DesktopFixture(unittest.TestCase):
 
 
 class AccountDesktopTest(DesktopFixture):
+    def test_background_sync_opt_in_backoff_and_access_loss(self):
+        app = self.app
+        app.open_sqlite(self.folder / "source.sqlite3", action="new")
+        owner = Account("tester@example.test", "active", "test-token", "tester")
+        app.sync_account = owner
+        service = MemoryService()
+        clock = Mock(return_value=0)
+        with patch("todo_account.AccountClient.from_environment", return_value=service), \
+                patch("tkinter.messagebox.askyesno", side_effect=[True, False, True]), \
+                patch.dict(App.sync_now.__globals__, monotonic=clock), \
+                patch.object(app, "run_in_background", side_effect=lambda work, done: done(work())) as run:
+            app.connect_private_library()
+            run.reset_mock()
+            app.sync_if_due()
+            run.assert_not_called()
+            app.background_sync_var.set(True)
+            app.toggle_background_sync()
+            self.assertFalse(app.store.background_sync)
+            app.background_sync_var.set(True)
+            app.toggle_background_sync()
+            self.assertTrue(open_library(app.store.path).background_sync)
+            app.sync_if_due()
+            app.sync_if_due()
+            self.assertEqual(run.call_count, 1)
+            clock.return_value = 60
+            app.sync_if_due()
+            self.assertEqual(run.call_count, 2)
+            app.quick_add_var.set("Offline tid:first")
+            app.quick_add()
+            run.side_effect = lambda work, done: done(AccountError("Offline"))
+            app.sync_if_due()
+            self.assertIn("offline", app.todo_status_var.get())
+            self.assertIn("pending", app.todo_status_var.get())
+            self.assertTrue(app.store.sync_pending)
+            app.sync_if_due()
+            self.assertEqual(run.call_count, 3)
+            clock.return_value = 65
+            run.side_effect = lambda work, done: done(SignInRequired("Suspended"))
+            app.sync_if_due()
+            self.assertIsNone(app.sync_account)
+            self.assertIn("access paused", app.todo_status_var.get())
+            clock.return_value = 3600
+            app.sync_if_due()
+            self.assertEqual(run.call_count, 4)
+            self.assertTrue(open_library(app.store.path).sync_pending)
+            app.sync_account = owner
+            run.side_effect = lambda work, done: done(work())
+            app.sync_now()
+            self.assertFalse(app.store.sync_pending)
+            app.background_sync_var.set(False)
+            app.toggle_background_sync()
+            self.assertFalse(open_library(app.store.path).background_sync)
+
+    def test_private_sync_review_dialog_and_delete(self):
+        app = self.app
+        app.open_sqlite(self.folder / "source.sqlite3", action="new")
+        app.quick_add_var.set("Original tid:t")
+        app.quick_add()
+        owner = Account("tester@example.test", "active", "test-token", "tester")
+        app.sync_account = owner
+        service = MemoryService()
+        with patch("todo_account.AccountClient.from_environment", return_value=service), \
+                patch("tkinter.messagebox.askyesno", return_value=True), \
+                patch.object(app, "run_in_background", side_effect=lambda work, done: done(work())):
+            app.connect_private_library()
+            other = open_library(join_library(self.folder / "other.sqlite3", service.slot, service, owner))
+            other.update_item("t", description="Remote description")
+            other.save()
+            request = prepare_sync(other, service, owner)
+            reply = service.sync(owner, {"action": "sync", "library": request.library_id,
+                                         "batch": request.batch}, private=True)
+            apply_sync(other, request, reply)
+            app.store.update_item("t", description="Local description", priority="AA")
+            app.store.save()
+            app.sync_now()
+            self.assertFalse(app.store.sync_pending)
+            self.assertIn("Review: 1", app.todo_status_var.get())
+            self.assertEqual(app.tools_menu.entrycget("Review sync changes...", "state"), "normal")
+
+            def edit(dialog):
+                self.assertEqual(dialog.text.get("1.0", "end-1c"), "Local description\nRemote description")
+                dialog.text.delete("1.0", "end")
+                dialog.text.insert("1.0", "Reviewed +project")
+                for child in dialog.winfo_children():
+                    for button in child.winfo_children():
+                        if button.cget("text") == "Save description":
+                            button.invoke()
+                            return
+                self.fail("Missing save button")
+
+            with patch.object(app.root, "wait_window", side_effect=edit):
+                app.review_sync_changes()
+            self.assertEqual(app.store.get_by_id("t").description, "Reviewed +project")
+            self.assertTrue(app.store.sync_pending)
+            self.assertFalse(app.store.review_count)
+            app.sync_now()
+            app.tree.selection_set("t")
+            app.delete_selected()
+            self.assertIsNone(app.deleted_task)
+            self.assertFalse(app.store.items)
+            app.sync_now()
+            self.assertEqual(json.loads(service.slot["history"])[-1]["changes"][0]["kind"], "tombstones")
+
     def test_lost_publication_reply_and_missing_candidate_offer_download_not_import(self):
         app = self.app
         todo = self.folder / "source.txt"

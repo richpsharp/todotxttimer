@@ -14,6 +14,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+from time import monotonic
 import tkinter as tk
 from tkinter import font as tkfont
 from tkinter import filedialog, messagebox, simpledialog, ttk
@@ -21,7 +22,7 @@ from urllib.parse import urlsplit
 import uuid
 import webbrowser
 
-from todo_account import Account, AccountClient, AccountError
+from todo_account import Account, AccountClient, AccountError, SignInRequired, SyncPaused
 from todo_core import (
     AppConfig,
     ConfigStore,
@@ -48,7 +49,8 @@ from todo_core import (
 from todo_report import generate_openai_report, report_tasks_in_range
 from todo_enrollment import activate_import, join_library, prepare_import, publish_import, review_source
 from todo_library import SQLiteStore, mark_converted_list, open_library
-from todo_sync import apply_sync, prepare_sync
+from todo_sessions import recorded_time
+from todo_sync import RetrySync, TimerBusy, apply_sync, prepare_sync
 from todo_upgrade import copy_database, promote_upgrade, stage_upgrade
 
 APP_TITLE = "TodoTimerTXT"
@@ -1000,6 +1002,99 @@ class ReportDateDialog(tk.Toplevel):
         close_modal_dialog(self)
 
 
+class SyncReviewDialog(tk.Toplevel):
+    """Present one durable conflict. Dismissing this window changes nothing."""
+
+    def __init__(self, master: tk.Misc, record: sqlite3.Row, count: int):
+        """Show both task versions or a read-only record of work not credited.
+
+        Args:
+            master: Desktop parent for the modal.
+            record: Review kind and JSON detail joined to the current task.
+            count: Number of outstanding decisions, including this one.
+        """
+        super().__init__(master)
+        self.title(f"Review sync changes ({count} remaining)")
+        self.transient(master)
+        self.result = None
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(2, weight=1)
+        kind, detail = record["kind"], json.loads(record["detail"])
+        current = record["description"]
+        editable = kind == "description" and not record["deleted"]
+        if editable:
+            heading = "Edit the combined description"
+            content = detail["local"] + "\n" + detail["remote"]
+            if current not in (detail["local"], detail["remote"]):
+                content += "\n" + current
+        elif kind == "interval":
+            heading = "Overlapping work or different stops"
+            intervals = []
+            for key, label in (("local", "Set aside on this computer"), ("remote", "Counted")):
+                row = detail[key]
+                start = recorded_time(row["started_at"], row["start_offset"])
+                end = recorded_time(row["ended_at"], row["end_offset"])
+                intervals.append(f"{label} ({row['device_id'][:8]})\n{start} to {end}\n"
+                                 f"{format_duration(row['ended_at'] - row['started_at'])}")
+            content = "\n\n".join(intervals)
+        elif kind == "adjustment":
+            heading = "Time correction set aside to prevent a negative balance"
+            content = f"{detail['day']}   {detail['seconds']:+d} seconds\n{detail['reason']}"
+        elif record["deleted"]:
+            heading = "Task deleted. These changes were kept for review."
+            if "started_at" in detail:
+                start = recorded_time(detail["started_at"], detail["start_offset"])
+                end = recorded_time(detail["ended_at"], detail["end_offset"])
+                content = f"Work: {start} to {end}\nDuration: {format_duration(detail['ended_at'] - detail['started_at'])}"
+            elif "seconds" in detail:
+                content = f"{detail['day']}   {detail['seconds']:+d} seconds\n{detail['reason']}"
+            elif "description" in detail:
+                content = detail["description"] + "\n\n" + "\n".join(
+                    f"{key.replace('_', ' ').title()}: {detail[key]}"
+                    for key in ("priority", "creation_date", "completion_date", "due_date", "last_worked_at")
+                    if detail[key] is not None)
+            else:
+                content = f"This computer: {detail['local']}\nOther computer: {detail['remote']}"
+        else:
+            heading = f"Competing {kind.replace('_', ' ')} changes"
+            content = (f"Previous revision ({detail['device']}): {detail['remote'] or 'None'}\n"
+                       f"This computer: {detail['local'] or 'None'}\nCurrent: {record[kind] or 'None'}")
+        ttk.Label(self, text=heading, style="Strong.TLabel", wraplength=510).grid(
+            row=0, column=0, sticky="w", padx=14, pady=(14, 4))
+        ttk.Label(self, text=f"{record['tid']}: {current[:130]}", wraplength=510).grid(
+            row=1, column=0, sticky="w", padx=14, pady=(0, 8))
+        self.text = tk.Text(self, width=64, height=10, wrap="word", undo=True, padx=6, pady=6)
+        self.text.grid(row=2, column=0, sticky="nsew", padx=(14, 0))
+        scroll = ttk.Scrollbar(self, command=self.text.yview)
+        scroll.grid(row=2, column=1, sticky="ns", padx=(0, 14))
+        self.text.configure(yscrollcommand=scroll.set)
+        self.text.insert("1.0", content)
+        if not editable:
+            self.text.configure(state="disabled")
+        buttons = ttk.Frame(self)
+        buttons.grid(row=3, column=0, sticky="e", padx=14, pady=14)
+        later = ttk.Button(buttons, text="Later", command=lambda: close_modal_dialog(self))
+        later.pack(side="left", padx=8)
+
+        def accept():
+            self.result = self.text.get("1.0", "end-1c").strip() if editable else ""
+            if editable:
+                try:
+                    if not self.result:
+                        raise TodoFormatError("Enter a task description.")
+                    TodoItem(task_id=record["tid"], description=self.result).validate_description()
+                except TodoFormatError as exc:
+                    messagebox.showerror(APP_TITLE, str(exc), parent=self)
+                    self.result = None
+                    return
+            close_modal_dialog(self)
+
+        ttk.Button(buttons, text="Save description" if editable else "Mark reviewed", command=accept).pack(side="left")
+        self.bind("<Escape>", lambda _: close_modal_dialog(self))
+        self.bind("<Control-Return>", lambda _: accept())
+        activate_modal_dialog(self, master, focus_widget=self.text if editable else later)
+
+
 class SyncAccountDialog(tk.Toplevel):
     """Collect one pilot account action. The app runs it after releasing the grab."""
 
@@ -1048,7 +1143,7 @@ class SyncAccountDialog(tk.Toplevel):
                 row=0, columnspan=2, sticky="w",
             )
             message = {
-                "active": "Account active. Manual sync is available.",
+                "active": "Account active. Sync is available.",
                 "suspended": "Access suspended. Contact your administrator.",
                 "verify_email": "Verify your email, then sign in again.",
                 "activation_required": "Activation code",
@@ -1897,6 +1992,7 @@ class TodoTimerApp:
         self.sync_configured = bool(os.environ.get("TODOTIMER_SERVICE_URL")
                                     and os.environ.get("TODOTIMER_FIREBASE_API_KEY"))
         self.account_request_running = False
+        self.background_sync_var = tk.BooleanVar(value=False)
         self.check_in_prompt_buckets: dict[str, int] = {}
         self.active_without_timer_started_at: datetime | None = None
         self.active_without_timer_prompt_open = False
@@ -2240,10 +2336,14 @@ class TodoTimerApp:
         menu.add_cascade(label="View", menu=view_menu)
 
         tools_menu = tk.Menu(menu, tearoff=False)
+        self.tools_menu = tools_menu
         if self.sync_configured:
             tools_menu.add_command(label="Sync account...", command=self.manage_sync_account)
             tools_menu.add_command(label="Connect private library...", command=self.connect_private_library)
             tools_menu.add_command(label="Sync now...", command=self.sync_now)
+            tools_menu.add_checkbutton(label="Background sync", variable=self.background_sync_var,
+                                       command=self.toggle_background_sync, state="disabled")
+        tools_menu.add_command(label="Review sync changes...", command=self.review_sync_changes, state="disabled")
         tools_menu.add_command(
             label="Generate report...",
             command=self.generate_report,
@@ -4244,6 +4344,9 @@ class TodoTimerApp:
             return
         if dialog.action == "sign_out":
             self.sync_account = None
+            if isinstance(self.store, SQLiteStore):
+                self.store.sync_message = ""
+            self.update_connection_status()
             self.status_var.set("Signed out. Your local list is unchanged.")
             return
 
@@ -4259,7 +4362,10 @@ class TodoTimerApp:
             else:
                 self.sync_account = result
                 if result.status == "active":
-                    self.status_var.set("Account active. Manual sync is available.")
+                    self.status_var.set("Account active. Sync is available.")
+                    if isinstance(self.store, SQLiteStore):
+                        self.store.next_sync = self.store.retry_delay = 0
+                        self.store.sync_message = ""
                     if on_active:
                         on_active()
                 else:
@@ -4416,8 +4522,8 @@ class TodoTimerApp:
                     f"{counts['tasks']} tasks, {counts['archive']} archived, "
                     f"{format_duration(counts['seconds'])} banked.\nLocal copy: {path}\n\n"
                     "Upload task text including notes, links, tags, dates, time history, any pending "
-                    "timer cutoff and source fingerprints. Keep originals unchanged. Manual sync only; no deletion or "
-                    "conflict merging yet. Use pilot data only.", default="no", parent=self.root,
+                    "timer cutoff and source fingerprints. Keep originals unchanged. Sync is manual unless "
+                    "you enable background sync. Deletions sync too. Use pilot data only.", default="no", parent=self.root,
                 ):
                     return
                 updated = replace(self.config, pending_private=journal)
@@ -4431,19 +4537,83 @@ class TodoTimerApp:
         self.status_var.set("Checking private library...")
         run(partial(client.sync, account, {"action": "status"}, private=True), decide)
 
-    def sync_now(self) -> None:
-        """Exchange an opted-in library, keeping private and disposable lists separate."""
+    def review_sync_changes(self) -> None:
+        """Resolve queued decisions locally, even when offline or signed out."""
+        store = self.store
+        if self.account_request_running or self.legacy_file_blocked():
+            self.status_var.set("Finish the current sync or timer recovery first.")
+            return
+        try:
+            while store.review_count:
+                with store.sessions.transaction() as db:
+                    record = db.execute("""SELECT r.*, t.tid, t.description, t.deleted, t.priority,
+                        t.due_date, t.creation_date FROM sync_review r JOIN tasks t ON t.id=r.task_id
+                        WHERE NOT r.reviewed ORDER BY r.id LIMIT 1""").fetchone()
+                dialog = SyncReviewDialog(self.root, record, store.review_count)
+                self.root.wait_window(dialog)
+                if dialog.result is None or self.store is not store:
+                    return
+                store.save_sync_review(record["id"], dialog.result)
+                self.refresh_tree()
+                self.update_connection_status()
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            messagebox.showerror(APP_TITLE, f"Could not save review. {exc}", parent=self.root)
+
+    def toggle_background_sync(self) -> None:
+        """Remember explicit permission to sync this private list while signed in."""
+        store = self.store
+        enabled = self.background_sync_var.get()
+        if enabled and not messagebox.askyesno(
+            APP_TITLE, "Sync this private list automatically while signed in?\n\n"
+            "This sends changes including notes, completed work and deletions, and downloads "
+            "edits from your other computers. Live timers stay local.", default="no", parent=self.root,
+        ):
+            self.background_sync_var.set(False)
+            return
+        try:
+            with store.sessions.transaction(write=True) as db:
+                db.execute("UPDATE private_library SET background=?", (enabled,))
+            store.background_sync = enabled
+            store.next_sync = store.retry_delay = 0
+            store.sync_message = ""
+            self.update_connection_status()
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            self.background_sync_var.set(store.background_sync)
+            messagebox.showerror(APP_TITLE, str(exc), parent=self.root)
+
+    def sync_if_due(self) -> None:
+        """Poll once a minute, send queued changes promptly and respect retry delays."""
+        store = self.store
+        if (not store.background_sync or self.account_request_running or self._closing
+                or not self.sync_account or self.sync_account.status != "active"
+                or self.config.pending_private or self.config.pending_migration
+                or store.pending or store.has_unsaved_changes or self.root.grab_current() is not None
+                or ((store.remote_recovery or store.waiting_for_timer) and store.running_items())):
+            return
+        if monotonic() >= store.next_sync or (store.sync_pending and not store.retry_delay):
+            self.sync_now(background=True)
+
+    def sync_now(self, *, background: bool = False, retry: bool = True) -> None:
+        """Exchange an opted-in library without waiting for HTTP on the Tk thread.
+
+        Args:
+            background: Never ask for credentials, takeover or confirmation.
+            retry: Allow one immediate send after rebasing a stale request.
+        """
+        store = self.store
+        if background and not (isinstance(store, SQLiteStore) and store.background_sync):
+            return
         if self.account_request_running or self.config.pending_private:
             self.status_var.set("An account request is already running.")
             return
-        store = self.store
         if not isinstance(store, SQLiteStore):
             messagebox.showinfo(APP_TITLE, "Test sync needs a new, empty local list. "
                                 "Text files cannot be synced.", parent=self.root)
             return
         account = self.sync_account
         if account is None or account.status != "active":
-            self.manage_sync_account(self.sync_now)
+            if not background:
+                self.manage_sync_account(self.sync_now)
             return
         connect = not store.sync_connected
         if connect:
@@ -4459,43 +4629,76 @@ class TodoTimerApp:
                 default="no", parent=self.root,
             ):
                 return
+
+        def failed(error):
+            """Retry only temporary failures. A permanent rejection leaves the outbox intact."""
+            message = str(error)
+            store.waiting_for_timer = isinstance(error, TimerBusy)
+            if isinstance(error, SignInRequired):
+                self.sync_account = None
+                store.sync_message = "access paused"
+                store.retry_delay = 0
+            elif isinstance(error, (RetrySync, TimerBusy)):
+                store.sync_message = "waiting for timer" if isinstance(error, TimerBusy) else "retry pending"
+                store.retry_delay = 5
+            elif isinstance(error, AccountError) and not isinstance(error, SyncPaused):
+                store.retry_delay = min(300, max(5, store.retry_delay * 2))
+                store.sync_message = "offline"
+            else:
+                store.retry_delay = math.inf
+                store.sync_message = "paused: use Sync now"
+            store.next_sync = monotonic() + store.retry_delay
+            self.update_connection_status()
+            if not background:
+                self.status_var.set("Sync paused. Local work is saved.")
+                messagebox.showerror(APP_TITLE, message, parent=self.root)
+
         try:
             client = AccountClient.from_environment()
             if client is None:
                 return
             request = prepare_sync(store, client, account, connect=connect)
         except (ValueError, OSError, sqlite3.Error) as exc:
-            messagebox.showerror(APP_TITLE, str(exc), parent=self.root)
+            failed(exc)
             return
 
         def finished(result):
             self.account_request_running = False
-            if self.store is not store:
-                self.status_var.set("List changed. Retry sync when you reopen the test list.")
+            if self.store is not store or self.sync_account is not account or self._closing:
+                if not background:
+                    self.status_var.set("List changed. Retry sync when you reopen the list.")
                 return
             if isinstance(result, Exception):
-                self.status_var.set("Sync failed. Local work is saved.")
-                message = str(result) if isinstance(result, AccountError) else "Sync service unavailable."
-                messagebox.showerror(APP_TITLE, message, parent=self.root)
+                failed(result if isinstance(result, AccountError) else AccountError("Sync service unavailable."))
                 return
             try:
                 sent, received = apply_sync(store, request, result)
             except (ValueError, OSError, OverflowError, sqlite3.Error) as exc:
-                self.status_var.set("Sync paused. Local work is saved.")
-                messagebox.showerror(APP_TITLE, f"Could not apply sync. {exc}", parent=self.root)
+                failed(exc)
                 return
-            self.refresh_tree()
+            store.sync_message = ""
+            store.retry_delay = 0
+            store.waiting_for_timer = False
+            store.next_sync = monotonic() + 60
+            if received or connect:
+                self.refresh_tree()
             self.update_connection_status()
+            if retry and "ancestors" in result and store.sync_pending:
+                self.sync_now(background=background, retry=False)
+                return
+            if background:
+                return
             pending = " More changes pending." if store.sync_pending else ""
             label = "Private sync" if store.private_library else "Test sync"
             self.status_var.set(f"{label}: sent {sent}, received {received}.{pending}")
 
         self.account_request_running = True
-        self.status_var.set("Syncing list...")
+        if not background:
+            self.status_var.set("Syncing list...")
         if store.private_library:
             data = {"action": "sync", "library": request.library_id, "batch": request.batch}
             takeover = None
-            if store.waiting_for_importer:
+            if store.waiting_for_importer and not background:
                 choice = messagebox.askyesnocancel(
                     APP_TITLE, "The importing computer has a pending timer.\n\n"
                     "Yes: check for its decision.\nNo: take over and stop at the saved cutoff. "
@@ -4764,13 +4967,16 @@ class TodoTimerApp:
         item = self.selected_item()
         if item is None or self.legacy_file_blocked():
             return
-        if isinstance(self.store, SQLiteStore) and self.store.sync_connected:
-            messagebox.showinfo(APP_TITLE, "Deletion is not available for synced lists yet. "
+        private = isinstance(self.store, SQLiteStore) and self.store.private_library
+        if isinstance(self.store, SQLiteStore) and self.store.sync_connected and not private:
+            messagebox.showinfo(APP_TITLE, "Deletion is not available for test lists. "
                                 "You can complete and archive this task.", parent=self.root)
             return
         if not messagebox.askyesno(
             APP_TITLE,
-            f"Delete this task?\n\n{item.description}",
+            ("Delete this task on all connected computers? This cannot be undone.\n\n"
+             if private else "Delete this task?\n\n") + item.description,
+            default="no",
             parent=self.root,
         ) or self.legacy_file_blocked():
             return
@@ -4789,8 +4995,9 @@ class TodoTimerApp:
             self.refresh_tree()
             item.stop_timer(now)
             self.status_var.set("Task deleted.")
-            self.deleted_task = DeletedTask(item, position, now.date(), daily_seconds)
-            self.undo_button.grid()
+            if not private:
+                self.deleted_task = DeletedTask(item, position, now.date(), daily_seconds)
+                self.undo_button.grid()
         except Exception as exc:
             messagebox.showerror(
                 APP_TITLE, f"Could not delete task:\n{exc}", parent=self.root
@@ -5418,9 +5625,15 @@ class TodoTimerApp:
         library = isinstance(self.store, SQLiteStore)
         sqlite_mode = bool(self.config.sqlite_file)
         can_convert = self.store.path is not None and not sqlite_mode and not self.migration_blocked
-        mode = (sqlite_mode, library, can_convert)
+        private = library and self.store.private_library
+        reviews = self.store.review_count if private else 0
+        mode = (sqlite_mode, library, can_convert, private, reviews, private and self.store.background_sync)
         if mode != self.storage_menu_state:
             self.storage_menu_state = mode
+            if self.sync_configured:
+                self.background_sync_var.set(bool(private and self.store.background_sync))
+                self.tools_menu.entryconfigure("Background sync", state="normal" if private else "disabled")
+            self.tools_menu.entryconfigure("Review sync changes...", state="normal" if reviews else "disabled")
             self.tree.configure(displaycolumns=TREE_COLUMNS if sqlite_mode else TEXT_COLUMNS)
             for label in ("Open archive.txt...", "Create new archive.txt..."):
                 self.file_menu.entryconfigure(label, state="disabled" if sqlite_mode else "normal")
@@ -5443,11 +5656,25 @@ class TodoTimerApp:
                 pending = self.store.sync_pending
                 label = "Private sync" if self.store.private_library else "Test sync"
                 detail = "changes pending" if pending else "saved locally"
-                if self.store.remote_recovery:
+                if private:
+                    if self.store.sync_message:
+                        detail = self.store.sync_message + (", pending" if pending else "")
+                    elif self.store.background_sync:
+                        if not self.sync_account:
+                            detail = "sign in" + (", pending" if pending else "")
+                        elif not pending:
+                            detail = "automatic"
+                    if reviews:
+                        detail += f" | Review: {reviews}"
+                if self.store.remote_recovery and not self.store.sync_message:
                     detail = "timer recovery pending"
                 self.todo_status_var.set(f"{label}: {detail}")
-                self.todo_status_tooltip.set_text(f"{path}\nLast manual sync: {self.store.last_sync} UTC")
-                self.todo_status_label.configure(foreground="#8a6d00" if pending else "#526270")
+                tooltip = f"{path}\nLast sync: {self.store.last_sync} UTC"
+                if reviews:
+                    tooltip += "\nTools > Review sync changes"
+                self.todo_status_tooltip.set_text(tooltip)
+                warning = pending or reviews or self.store.sync_message
+                self.todo_status_label.configure(foreground="#8a6d00" if warning else "#526270")
             else:
                 self.todo_status_var.set("✓ Local list" if ready else "! Local list unavailable")
                 self.todo_status_tooltip.set_text(str(path))
@@ -5804,6 +6031,8 @@ class TodoTimerApp:
 
     def _tick(self) -> None:
         try:
+            if isinstance(self.store, SQLiteStore) and self.store.private_library and not self.migration_blocked:
+                self.sync_if_due()
             if self.migration_blocked or (
                 self.config.sqlite_file and (
                     not isinstance(self.store, SQLiteStore) or self.store.pending or self.store.waiting_for_importer

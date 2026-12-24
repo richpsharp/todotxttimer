@@ -13,6 +13,14 @@ class AccountError(Exception):
     """A safe-to-display account failure; never contains a remote response or token."""
 
 
+class SyncPaused(AccountError):
+    """A rejected operation needs user intervention, not a scheduled retry."""
+
+
+class SignInRequired(SyncPaused):
+    """Expired or suspended access. Stop sending until the user signs in again."""
+
+
 @dataclass(frozen=True, slots=True)
 class Account:
     """An in-memory Firebase sign-in and its last observed service status."""
@@ -140,14 +148,16 @@ class AccountClient:
         if status == 200:
             return data
         if status == 401:
-            raise AccountError("Your sign-in expired. Sign out and sign in again.")
+            raise SignInRequired("Your sign-in expired. Sign in again.")
         if status == 403:
-            raise AccountError("Sync access denied. Check your account. Local work is still available.")
+            raise SignInRequired("Sync access denied. Check your account. Local work is still available.")
         if status == 409:
             if private:
-                raise AccountError("The private library changed or has a pending recovery. "
-                                   "Check its status before retrying. Your local work is saved.")
+                raise SyncPaused("The private library changed or has a pending recovery. "
+                                 "Check its status before retrying. Your local work is saved.")
             raise AccountError("Sync conflict. Keep both copies for review. No local work was replaced.")
         if status == 413:
-            raise AccountError("The pilot library is full. Changes are still saved locally.")
+            raise SyncPaused("The pilot library is full. Changes are still saved locally.")
+        if status == 400:
+            raise SyncPaused("The service rejected the request. Check the app and service versions.")
         raise AccountError("Sync failed. Local changes are saved. Retry Sync now.")

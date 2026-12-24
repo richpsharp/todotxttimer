@@ -3,9 +3,9 @@
 **Design proposal for [#151](https://github.com/richpsharp/todotxttimer/issues/151).**
 The desktop app defaults to text. The [local pilot](../README.md#upgrade-your-task-list)
 offers a guided upgrade to SQLite on one computer. The [account pilot](account-pilot.md)
-supports [manual sync for disposable lists](manual-sync.md) and
-[coordinated private upgrades](private-upgrade.md). Background sync and
-shared tasks are still planned.
+supports [manual sync for disposable lists](manual-sync.md),
+[coordinated private upgrades](private-upgrade.md) and
+[optional background sync](offline-sync.md). Shared tasks are still planned.
 
 ## Reading order
 

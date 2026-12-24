@@ -10,8 +10,7 @@ import uuid
 
 from todo_account import Account, AccountClient
 from todo_core import AppConfig, TodoFormatError
-from todo_library import SQLiteStore, mark_converted_list, open_library
-from todo_sessions import PRIVATE_VERSION
+from todo_library import SQLiteStore, install_private_review, mark_converted_list, open_library
 from todo_sync import SyncRequest, apply_record, install_sync_tracking
 from todo_sync_protocol import FIELDS, MAX_HISTORY_BYTES, SyncConflict, exchange, import_digest, validate_batch
 from todo_upgrade import (
@@ -156,7 +155,7 @@ def _bind(db: sqlite3.Connection, request: SyncRequest, cursor: int, pending: st
     db.execute("CREATE TABLE private_library (library TEXT PRIMARY KEY NOT NULL, pending_session TEXT)")
     db.execute("INSERT INTO private_library VALUES (?,?)", (request.library_id, pending))
     db.execute("UPDATE desktop_library SET id=?", (request.library_id,))
-    db.execute(f"PRAGMA user_version={PRIVATE_VERSION}")
+    install_private_review(db)
 
 
 def activate_import(journal: dict, slot: dict) -> Path:
@@ -220,7 +219,7 @@ def join_library(destination: Path, slot: dict, client: AccountClient, account: 
         library = open_library(candidate, create=True)
         with library.sessions.transaction(write=True) as db:
             for index, batch in enumerate(history):
-                validate_batch(batch, initial=index == 0)
+                validate_batch(batch, initial=index == 0, private=True)
                 if batch["cursor"] > index or not batch["changes"]:
                     raise SyncConflict("Invalid private history.")
                 for change in batch["changes"]:

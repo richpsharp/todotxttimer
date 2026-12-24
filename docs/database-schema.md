@@ -7,7 +7,7 @@
 The [command-line tool](../README.md#try-sqlite-import-and-export) creates
 one database per import. [The schema](../todo_sqlite.py) uses
 `PRAGMA user_version = 1` by default. Read-only export understands versions
-1 through 5. The desktop app upgrades version 2 and 3 libraries to version 4.
+1 through 6. The desktop app upgrades version 2 and 3 libraries to version 4.
 
 - `tasks.id` is an internal UUID. `tid` is the unique text ID across both
   files, assigned once on import when absent. `archived` and `line_number`
@@ -115,6 +115,21 @@ pending imported session ID until recovery is confirmed. The manual
 each device. The version keeps older clients from uploading these records
 to the unrelated disposable pilot. Unconnected local lists stay at version 4.
 
+## Version 6: private reconciliation
+
+New private lists use version 6. Opening a version 5 library makes a verified
+timestamped backup beside it, checks the ID and revision again, and migrates
+in one transaction. Existing queued edits, frozen requests and cursors survive.
+Version 5 clients cannot open the upgraded file. Use matching versions of
+the desktop and service on both machines.
+
+The local `private_library.background` flag defaults to off. The restore
+command clears it and generates a fresh device ID. The new `sync_review`
+table holds local-only decisions and evidence, including task text and
+time records, even after acknowledgment. Protect backups accordingly.
+The private delete guard is removed; `tasks.deleted` stays set permanently
+and sync sends a tombstone. See [offline sync](offline-sync.md).
+
 The following sections describe the target model, including future
 [roadmap steps](implementation-roadmap.md) for sync.
 
@@ -194,7 +209,7 @@ work. Correcting history must leave an audit trail and no negative totals.
 ## Backup and restore
 
 [Step 4](migration.md#local-upgrade-rehearsal-step-4) provides manual
-backup and restore for versions 1 through 5. A library created by staging also
+backup and restore for versions 1 through 6. A library created by staging also
 stores its local attempt ID in `local_import`. This identifies a retry, not
 an account or permission to sync.
 

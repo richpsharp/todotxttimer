@@ -179,7 +179,7 @@ class EnrollmentTest(TestCase):
         self.assertEqual(len(list(self.root.glob("*_before_sync_*.sqlite3"))), 1)
         self.assertEqual(json.loads((self.root / "work.txt.migrated.json").read_text())["mode"], "synced")
 
-    def test_takeover_is_idempotent_and_rejects_a_second_offline_decision(self):
+    def test_takeover_is_idempotent_and_quarantines_a_second_offline_decision(self):
         close = datetime.now().astimezone().replace(microsecond=0) - timedelta(minutes=1)
         self.todo.write_text(f"Timer tid:t active:{format_timestamp(close - timedelta(minutes=4))}\n")
         self.config.last_closed_at = format_timestamp(close)
@@ -199,9 +199,15 @@ class EnrollmentTest(TestCase):
         original.sessions.resolve(original.pending.id, "continue", close + timedelta(minutes=2))
         original.reload()
         original.save(stop=True, now=close + timedelta(minutes=3))
-        with self.assertRaises(SyncConflict):
-            self.sync(original)
-        self.assertTrue(original.sync_pending)
+        self.sync(original)
+        self.assertEqual(original.review_count, 1)
+        self.assertEqual(original.get_by_id("t").time_spent_seconds, 240)
+        with original.sessions.transaction() as db:
+            detail = json.loads(db.execute("SELECT detail FROM sync_review WHERE kind='interval'").fetchone()[0])
+            self.assertEqual(detail["local"]["id"], detail["remote"]["id"])
+            self.assertEqual(detail["recoveries"][0]["choice"], "continue")
+        self.sync(original)
+        self.assertFalse(original.sync_pending)
         self.assertEqual(self.sync(other), (0, 0))
         self.assertEqual(other.get_by_id("t").time_spent_seconds, 240)
 

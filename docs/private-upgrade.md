@@ -1,6 +1,6 @@
 # Coordinated private upgrade (step 9)
 
-Use **copies and a dedicated test account**. This is a manual pilot, not a
+Use **copies and a dedicated test account**. This is an opt-in pilot, not a
 production migration. No service is deployed by updating the app. The
 [step 8 test list](manual-sync.md) is independent: don't use its empty-list
 connection to start an upgrade. A new private account has one library slot.
@@ -27,7 +27,8 @@ connection to start an upgrade. A new private account has one library slot.
 5. Finish recovery on A, stop the timer and use **Tools > Sync now** on A
    and then B. Add new work on B, stop and sync both ways. Reopen either
    enrolled list without a connection: it works locally. To send changes
-   again, sign into the same service and account. Sync remains manual.
+   again, sign into the same service and account. Sync stays manual unless
+   you enable [background sync](offline-sync.md) on that computer.
 
 **Already upgraded locally?** Use a different test account with no library.
 Stop the timer and connect the existing local list. A verified timestamped
@@ -69,8 +70,9 @@ compares the attempt and snapshot digest, then writes the complete initial
 batch and published state together. No partially uploaded list is visible.
 The pilot keeps the step 8 **256 KiB total history limit**, including the
 opening snapshot and later edits. Larger imports fail before reservation;
-there is no multi-batch upload, automatic deletion, conflict resolution or
-background sync. Keep real data local until the [rollout gates](implementation-roadmap.md)
+there is no multi-batch upload. [Step 10](offline-sync.md) adds offline
+reconciliation, synced deletions and optional background sync. Keep real
+data local until the [rollout gates](implementation-roadmap.md)
 pass. Stopping a disposable emulator can erase all of its server state.
 
 Run `python -B -m unittest tests.test_enrollment tests.test_desktop.AccountDesktopTest`
