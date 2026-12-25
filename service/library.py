@@ -1,12 +1,12 @@
 """One authenticated private library slot per account, separate from test sync."""
 
 from collections import Counter
-import json
 import re
 
 from todo_sync_protocol import ID, SyncConflict, exchange, import_digest, validate_batch
 from todo_core import format_timestamp
 from todo_sessions import recorded_time
+from .history import History
 
 
 def library_request(transaction, owner, data: dict, *, usage: Counter | None = None) -> dict:
@@ -42,7 +42,7 @@ def library_request(transaction, owner, data: dict, *, usage: Counter | None = N
         return slot
     snapshot = ref.get(transaction=transaction)
     slot = snapshot.to_dict() if snapshot.exists else {"state": "absent"}
-    history = json.loads(slot.pop("history")) if slot["state"] == "published" else []
+    log = History(transaction, ref, slot, usage)
     if action == "status":
         return slot
     if action == "cancel":
@@ -64,6 +64,7 @@ def library_request(transaction, owner, data: dict, *, usage: Counter | None = N
             raise SyncConflict("No matching timer to recover.")
         if slot["pending_session"]:
             # While recovery is pending no other batch can have been accepted.
+            history = log.read()
             task = next(change["row"] for change in history[0]["changes"]
                         if change["kind"] == "tasks" and change["row"]["id"] == cutoff["task_id"])
             stopped = format_timestamp(recorded_time(cutoff["ended_at"], cutoff["end_offset"]))
@@ -72,16 +73,18 @@ def library_request(transaction, owner, data: dict, *, usage: Counter | None = N
                 {"kind": "work_sessions", "row": cutoff},
             ]}
             exchange(history, batch)
-            transaction.update(ref, {"history": json.dumps(history), "pending_session": None})
-            usage["writes"] += 1
+            slot["pending_session"] = None
+            log.append(batch, slot)
         return {"pending_session": None}
     if action == "sync":
         if slot["state"] != "published" or data["library"] != manifest["library"]:
             raise SyncConflict("No matching published library.")
         batch = data["batch"]
-        before = len(history)
         cursor = batch["cursor"]
-        if batch["changes"] and cursor < before:
+        if not batch["changes"]:
+            return {"cursor": log.cursor, "batches": log.read(cursor), "pending_session": slot["pending_session"]}
+        history = log.read()
+        if cursor < log.cursor:
             # Do not commit a stale snapshot. Supply the common ancestors from
             # the authenticated log, not the other device's cumulative totals.
             # A lost receipt must still match the original upload exactly.
@@ -91,7 +94,7 @@ def library_request(transaction, owner, data: dict, *, usage: Counter | None = N
                 raise SyncConflict("Operation ID reused with different contents.")
             # Version 5 could accept an upload behind *unrelated* changes.
             # Return that receipt too, but never acknowledge a later operation.
-            end = before if accepted is None else accepted + 1
+            end = log.cursor if accepted is None else accepted + 1
             suffix = history[cursor:end]
             if accepted == cursor:
                 return {"cursor": end, "batches": suffix, "pending_session": slot["pending_session"]}
@@ -104,7 +107,7 @@ def library_request(transaction, owner, data: dict, *, usage: Counter | None = N
             return {"cursor": end, "batches": suffix, "ancestors": list(ancestors.values()),
                     "pending_session": slot["pending_session"]}
         result = exchange(history, batch)
-        if len(history) != before:
+        if len(history) != log.cursor:
             if slot["pending_session"]:
                 cutoff = manifest["cutoff"]
                 matching = next((change["row"] for change in batch["changes"]
@@ -115,8 +118,7 @@ def library_request(transaction, owner, data: dict, *, usage: Counter | None = N
                                ("task_id", "started_at", "start_offset", "start_operation", "worker_id", "device_id"))):
                     raise SyncConflict("Finish timer recovery on the importing computer first.")
             slot["pending_session"] = None
-            transaction.update(ref, {"history": json.dumps(history), "pending_session": None})
-            usage["writes"] += 1
+            log.append(batch, slot)
         return {**result, "pending_session": slot["pending_session"]}
 
     if data["attempt"] != manifest["attempt"]:
@@ -131,10 +133,9 @@ def library_request(transaction, owner, data: dict, *, usage: Counter | None = N
                 and not change["row"]["archived"] and not change["row"]["completed"]
                 for change in batch["changes"]):
             raise SyncConflict("No open task for this recovery.")
-        exchange(history, batch)
+        exchange([], batch)
         slot.update(state="published", pending_session=manifest["pending_session"])
-        transaction.set(ref, {**slot, "history": json.dumps(history)})
-        usage["writes"] += 1
+        log.append(batch, slot)
     return slot
 
 

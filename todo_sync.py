@@ -9,7 +9,7 @@ from todo_account import Account, AccountClient
 from todo_core import format_timestamp
 from todo_library import SQLiteStore, index_private_tags
 from todo_sessions import recorded_time
-from todo_sync_protocol import FIELDS, MAX_HISTORY_BYTES, SyncConflict, validate_batch
+from todo_sync_protocol import FIELDS, MAX_BATCH_BYTES, SyncConflict, validate_batch
 
 
 @dataclass(frozen=True)
@@ -120,8 +120,8 @@ def prepare_sync(store: SQLiteStore, client: AccountClient, account: Account, *,
     validate_batch(batch, private=store.private_library)
     if changes:
         payload = json.dumps(batch)
-        if len(payload) > MAX_HISTORY_BYTES:
-            raise ValueError("Too much data for the test library. Local changes are saved.")
+        if len(payload) > MAX_BATCH_BYTES:
+            raise ValueError("This upload exceeds 4 MiB. Local changes are saved.")
         # A concurrent edit between the two transactions fails the desktop
         # revision check. Later edits get new sequence numbers, even to the same row.
         with store.sessions.transaction(write=True) as db:

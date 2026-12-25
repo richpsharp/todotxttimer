@@ -12,7 +12,7 @@ from todo_account import Account, AccountClient
 from todo_core import AppConfig, TodoFormatError
 from todo_library import SQLiteStore, install_private_review, mark_converted_list, open_library
 from todo_sync import SyncRequest, apply_record, install_sync_tracking
-from todo_sync_protocol import FIELDS, MAX_HISTORY_BYTES, SyncConflict, exchange, import_digest, validate_batch
+from todo_sync_protocol import FIELDS, MAX_BATCH_BYTES, SyncConflict, exchange, import_digest, validate_batch
 from todo_upgrade import (
     _check_sidecars, _file_digest, _publish, _verify_sources, copy_database, promote_upgrade,
     stage_upgrade, verify_database,
@@ -101,8 +101,8 @@ def _snapshot(db: sqlite3.Connection, attempt: str) -> dict:
             WHERE task_id IN (SELECT id FROM tasks WHERE NOT deleted) AND seconds>0 ORDER BY task_id"""):
         changes.append({"kind": "opening_days", "row": dict(row)})
     batch = {"operation": attempt, "cursor": 0, "changes": changes}
-    if len(json.dumps([batch])) > MAX_HISTORY_BYTES:
-        raise ValueError("This list exceeds the private pilot limit. No reservation was made.")
+    if len(json.dumps(batch)) > MAX_BATCH_BYTES:
+        raise ValueError("The opening snapshot exceeds 4 MiB. No reservation was made.")
     validate_batch(batch, initial=True)
     exchange([], batch)
     return batch

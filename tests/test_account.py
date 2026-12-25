@@ -1,5 +1,6 @@
 """Desktop account checks that need neither Firebase nor a network connection."""
 
+from io import BytesIO
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
@@ -65,3 +66,17 @@ class AccountClientTest(TestCase):
             with self.assertRaisesRegex(AccountError, "Local work"):
                 self.client.check_access(account)
         self.assertEqual(connection.close.call_count, 2)
+
+    def test_never_accept_truncated_or_extra_streamed_changes(self):
+        account = Account(self.email, "active", "token", "owner")
+        header = b'{"cursor":1,"batches":1,"ancestors":1}\n'
+        for payload in (b"", header, header + b"{}\n", header + b"{}\n{}",
+                        header + b"{}\n{}\n{}\n", b'{"batches":-1}\n'):
+            response = BytesIO(payload)
+            response.status = 200
+            response.headers = Mock()
+            response.headers.get_content_type.return_value = "application/x-ndjson"
+            with patch("todo_account.HTTPSConnection") as connection:
+                connection.return_value.getresponse.return_value = response
+                with self.assertRaises(AccountError):
+                    self.client.sync(account, {}, private=True)

@@ -19,7 +19,9 @@ FIELDS = {
     "time_adjustments": ("id", "task_id", "worker_id", "device_id", "recorded_at",
                          "recorded_offset", "day", "seconds", "day_seconds", "reason"),
 }
-MAX_HISTORY_BYTES = 256 * 1024
+# Limit one atomic upload, not a library's lifetime or a multi-batch download.
+MAX_BATCH_BYTES = 4 * 1024 * 1024
+MAX_REQUEST_BYTES = MAX_BATCH_BYTES + 2048
 ID = re.compile("[0-9a-f]{32}")
 
 
@@ -125,7 +127,7 @@ def exchange(history: list[dict], batch: dict) -> dict:
 
     Args:
         history: This account's committed, ordered batches. List position plus
-            one is the server revision. The bounded pilot keeps every receipt.
+            one is the server revision. Keep every receipt for offline retries.
         batch: Validated request with the last applied cursor. Empty changes
             mean pull only and do not advance the revision.
 
@@ -134,7 +136,7 @@ def exchange(history: list[dict], batch: dict) -> dict:
 
     Raises:
         SyncConflict: Stale task edit, reused ID, overlap or conflicting balance.
-        OverflowError: The disposable history has reached the pilot limit.
+        OverflowError: One atomic batch is too large.
     """
     base = batch["cursor"]
     if base > len(history):
@@ -196,7 +198,7 @@ def exchange(history: list[dict], batch: dict) -> dict:
     if any(seconds < 0 for seconds in balances.values()):
         raise SyncConflict("Negative time balance.")
     if batch["changes"]:
-        if len(json.dumps([*history, batch])) > MAX_HISTORY_BYTES:
-            raise OverflowError("Test library is full.")
+        if len(json.dumps(batch)) > MAX_BATCH_BYTES:
+            raise OverflowError("The sync batch is too large.")
         history.append(batch)
     return {"cursor": len(history), "batches": history[base:]}

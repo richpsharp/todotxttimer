@@ -391,9 +391,73 @@ class AccountServiceTest(unittest.TestCase):
             self.assertIn(row["action"], {"status", "claim", "publish", "sync"})
             self.assertEqual(row["status"], 200)
         totals = {name: sum(row[name] for row in rows) for name in counters}
-        self.assertEqual((totals["writes"], totals["deletes"]), (10, 0))
+        self.assertEqual((totals["writes"], totals["deletes"]), (19, 0))
         self.assertGreaterEqual(totals["read_attempts"], len(rows) * 2)
         print("Pilot usage:", json.dumps({"requests": len(rows), **totals}, sort_keys=True))
+
+    def test_large_private_import_retry_and_multibatch_download(self):
+        """Exceed the former cap, Firestore document size and one HTTP upload."""
+        _, code = admin.issue_code(self.db, self.email, 1)
+        owner = self.client.check_access(self.account, code)
+        second = self.client.sign_in(self.email, self.password)
+        ref = self.db.collection("accounts").document(owner.uid).collection("libraries").document("private")
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            store = open_library(root / "desktop.sqlite3", create=True)
+            text = "a" * (1150 * 1024)
+            store.add_from_text(f"Opening {text} tid:large spent:01:00:00")
+            store.save()
+            journal, _ = prepare_import(store, store.path, AppConfig(), self.client, owner)
+            slot = publish_import(journal, self.client, owner)
+            desktop = open_library(activate_import(journal, slot))
+            for revision in range(1, 4):
+                desktop.update_item("large", description=f"Edit {revision} {text}")
+                desktop.save()
+                request = prepare_sync(desktop, self.client, owner)
+                body = {"action": "sync", "library": request.library_id, "batch": request.batch}
+                reply = self.client.sync(owner, body, private=True)
+                self.assertEqual(self.client.sync(owner, body, private=True), reply)
+                self.assertEqual(apply_sync(desktop, request, reply), (1, 0))
+            metadata = ref.get().to_dict()
+            self.assertEqual(metadata["cursor"], 4)
+            self.assertNotIn("history", metadata)
+            pages = [len(doc.get("data")) for doc in ref.collection("history_pages").stream()]
+            self.assertGreater(sum(pages), 4 * 1024 * 1024)
+            self.assertLessEqual(max(pages), 512 * 1024)
+            laptop = open_library(join_library(root / "second.sqlite3", slot, self.client, second))
+            self.assertEqual(laptop.get_by_id("large").description, f"Edit 3 {text}")
+            self.assertEqual(laptop.get_by_id("large").time_spent_seconds, 3600)
+            with patch.dict(self.api.config, PILOT_USAGE=True), self.assertLogs(self.api.logger, "INFO") as logs:
+                pull = prepare_sync(laptop, self.client, second)
+                result = self.client.sync(second, {**body, "batch": pull.batch}, private=True)
+                self.assertEqual(result["batches"], [])
+            counts = json.loads(logs.records[0].getMessage().removeprefix("private_usage "))
+            self.assertEqual((counts["read_attempts"], counts["writes"]), (2, 0))
+
+    def test_manual_inline_history_upgrades_only_when_a_new_batch_commits(self):
+        """Read a legacy receipt, then append and pull using both wire formats."""
+        _, code = admin.issue_code(self.db, self.email, 1)
+        owner = self.client.check_access(self.account, code)
+        ref = self.db.collection("accounts").document(owner.uid).collection("pilots").document("manual-v1")
+        with TemporaryDirectory() as directory:
+            store = open_library(Path(directory) / "local.sqlite3", create=True)
+            first = prepare_sync(store, self.client, owner, connect=True)
+            apply_sync(store, first, self.client.sync(owner, first.batch))
+            store.add_from_text("First tid:one")
+            store.save()
+            old = prepare_sync(store, self.client, owner)
+            ref.set({"history": json.dumps([old.batch])})
+            receipt = self.client.sync(owner, old.batch)
+            self.assertIn("history", ref.get().to_dict())
+            self.assertEqual(apply_sync(store, old, receipt), (1, 0))
+            store.update_item("one", description="Later " + "a" * 300000)
+            store.save()
+            second = prepare_sync(store, self.client, owner)
+            self.assertEqual(self.client.sync(owner, second.batch)["cursor"], 2)
+            self.assertEqual(ref.get().to_dict(), {"cursor": 2, "pages": 1})
+            response = self.api.test_client().post("/v1/pilot/sync", json=first.batch,
+                headers={"Authorization": "Bearer " + owner.token})
+            self.assertEqual(response.json["batches"], [old.batch, second.batch])
 
     def test_private_reconnect_suspension_replay_and_deletion(self):
         """Exercise the roadmap example over HTTP with independent sign-ins and files."""
