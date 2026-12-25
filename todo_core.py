@@ -243,6 +243,7 @@ class AppConfig:
     sqlite_library_id: str = ""
     pending_migration: str = ""
     pending_private: dict = field(default_factory=dict)
+    legacy_fingerprints: dict = field(default_factory=dict)
     keep_text_files: list[str] = field(default_factory=list)
     update_repository: str = "origin"
     update_branch: str = "main"

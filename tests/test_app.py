@@ -26,6 +26,9 @@ class AppTest(unittest.TestCase):
         self.app.store = TodoStore()
         self.app.migration_blocked = False
         self.app.check_library_first = False
+        self.app.choose_startup_list = False
+        self.app.startup_problem = ""
+        self.app.upgrade_mode = ""
         self.now = datetime.now().replace(microsecond=0)
         self.app.config = AppConfig(worked_today_date=self.now.date().isoformat())
         self.app.check_in_prompt_buckets = {}

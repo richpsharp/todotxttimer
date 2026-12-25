@@ -49,14 +49,6 @@ def prepare_import(store, destination: Path, settings: AppConfig, client: Accoun
         if store.path.read_text(encoding="utf-8-sig") != store.loaded_content:
             raise TodoFormatError("The text list changed. Review it and reload before upgrading.")
         archive = Path(settings.archive_file) if settings.archive_file else None
-        for path in (store.path, archive):
-            if path is not None and any(
-                sibling.name.casefold().startswith(path.stem.casefold() + " (")
-                and "conflicted copy" in sibling.name.casefold()
-                and sibling.suffix.casefold() == path.suffix.casefold()
-                for sibling in path.parent.iterdir()
-            ):
-                raise TodoFormatError(f"Review the conflicted copy of {path.name} before importing.")
         stage_upgrade(store.path, destination, as_of=datetime.now().astimezone(),
                       archive_path=archive, config=settings)
         # This is still a private candidate, not the user's selected database.
@@ -234,8 +226,23 @@ def join_library(destination: Path, slot: dict, client: AccountClient, account: 
 
 
 def review_source(todo: Path, archive: Path | None, manifest: dict) -> str:
-    """Describe stale local copies without parsing or importing them on a join."""
+    """Compare legacy files without importing them or accepting a new baseline.
+
+    Args:
+        todo: Locally configured original text list.
+        archive: Its configured archive, or None.
+        manifest: Library UUID in library and original digests in todo and
+            archive. A missing archive has a null digest.
+
+    Returns:
+        An empty string on a match, or a notice naming all divergent copies.
+
+    Raises:
+        SyncConflict: A marker does not identify the expected library.
+    """
     marker = todo.with_name(todo.name + ".migrated.json")
+    if marker.is_symlink():
+        raise SyncConflict("Review the linked migration marker before connecting.")
     if marker.exists():
         data = json.loads(marker.read_text(encoding="utf-8"))
         if (not isinstance(data, dict) or data.get("version") != 1
@@ -244,8 +251,15 @@ def review_source(todo: Path, archive: Path | None, manifest: dict) -> str:
                 or data.get("todo_sha256") != manifest["todo"]
                 or data.get("archive_sha256") != manifest["archive"]):
             raise SyncConflict("The local migration marker does not match this account. Review it first.")
+    differences = []
     for name, path in (("todo", todo), ("archive", archive)):
-        if (path and (not path.is_file() or _file_digest(path) != manifest[name])) or (
-                path is None and manifest[name] is not None):
-            return "Local files differ from the published originals. Keep them for review. "
-    return ""
+        if path is None:
+            if manifest[name] is not None:
+                differences.append(f"No local {name} file selected")
+        elif not path.is_file():
+            differences.append(f"Unavailable: {path}")
+        elif _file_digest(path) != manifest[name]:
+            differences.append(f"Changed: {path}")
+    if not differences:
+        return ""
+    return "Local files differ from the originals. Keep them for review.\n" + "\n".join(differences) + "\n\n"

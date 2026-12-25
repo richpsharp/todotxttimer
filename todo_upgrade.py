@@ -112,6 +112,7 @@ def verify_database(db: sqlite3.Connection) -> int:
 def copy_database(
     source: Path, destination: Path, *, restore: bool = False,
     expected_library: tuple[str, int] | None = None,
+    expected_id: str = "",
 ) -> Path:
     """Back up or restore a consistent SQLite snapshot to a new path.
 
@@ -122,6 +123,8 @@ def copy_database(
             sessions retain their original device and worker IDs.
         expected_library: The (desktop library ID, revision) to require for
             automatic and pre-upgrade snapshots.
+        expected_id: The missing desktop library's ID. A recovery snapshot
+            can have an older revision, but must identify the same library.
 
     Returns:
         The verified destination path.
@@ -143,6 +146,9 @@ def copy_database(
         with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)) as original:
             original.execute("BEGIN")
             version = verify_database(original)
+            if expected_id and (version not in DESKTOP_VERSIONS or
+                    original.execute("SELECT id FROM desktop_library").fetchone()[0] != expected_id):
+                raise TodoFormatError("This backup belongs to a different library.")
             if expected_library is not None and (
                 version not in DESKTOP_VERSIONS or original.execute(
                     "SELECT id, revision FROM desktop_library"
@@ -242,6 +248,16 @@ def _verify_import(
         raise TodoFormatError("Unexpected pending timer recovery.")
 
 
+def check_import_source(path: Path) -> None:
+    """Reject migrated files and adjacent unresolved Dropbox conflict copies."""
+    check_legacy_file(path)
+    if any(sibling.name.casefold().startswith(path.stem.casefold() + " (")
+           and "conflicted copy" in sibling.name.casefold()
+           and sibling.suffix.casefold() == path.suffix.casefold()
+           for sibling in path.parent.iterdir()):
+        raise TodoFormatError(f"Review the conflicted copy of {path.name} before importing.")
+
+
 def _verify_sources(journal: Path, manifest: dict) -> None:
     """Reject changed originals, damaged snapshots and markers received since staging."""
     for name, entry in manifest["sources"].items():
@@ -251,7 +267,7 @@ def _verify_sources(journal: Path, manifest: dict) -> None:
         if _file_digest(snapshot) != entry["sha256"]:
             raise TodoFormatError(f"Damaged upgrade snapshot: {snapshot}")
         original = Path(entry["path"])
-        check_legacy_file(original)
+        check_import_source(original)
         if _file_digest(original) != entry["sha256"]:
             raise TodoFormatError(f"Source changed since staging: {original}. Review both copies.")
 
@@ -297,7 +313,7 @@ def stage_upgrade(
     contents = {}
     for name, path in paths.items():
         if path is not None:
-            check_legacy_file(path)
+            check_import_source(path)
             contents[name] = path.read_bytes()
     request = {
         "destination": str(database_path.absolute()),

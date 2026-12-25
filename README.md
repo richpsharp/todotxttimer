@@ -126,6 +126,10 @@ Review sync changes** for competing descriptions and work set aside locally.
 Use copies only for both pilots. Normal desktop use requires no account,
 Firebase packages or Java.
 
+The [two-computer pilot](docs/multi-device-pilot.md) adds opt-in startup
+choices, review of changed originals and backup recovery. Normal startup
+is unchanged while the hosted trial and cost review are pending.
+
 ## Protected lists
 
 If a file named `work.txt.migrated.json` appears next to `work.txt`, the

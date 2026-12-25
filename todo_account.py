@@ -150,6 +150,8 @@ class AccountClient:
         if status == 401:
             raise SignInRequired("Your sign-in expired. Sign in again.")
         if status == 403:
+            if data.get("error") == "upgrades_paused":
+                raise SyncPaused("New upgrades are paused. Keep your local files and retry later.")
             raise SignInRequired("Sync access denied. Check your account. Local work is still available.")
         if status == 409:
             if private:
