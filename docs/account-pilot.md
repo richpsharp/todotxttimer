@@ -132,6 +132,9 @@ a suspension or spend another invitation for an already active user.
 
 ## Before any hosted pilot
 
+See [step 11.1](cloud-run.md) for a preview-first Cloud Run deployment
+and the desktop and operator steps for a hosted test.
+
 - Use a dedicated Firebase project, Firebase Authentication with email and
   password, invited test users and the default Firestore database. Apply
   [these deny-all rules](../service/firestore.rules) only to that dedicated

@@ -6,7 +6,7 @@ import json
 import os
 from urllib.parse import quote, urlsplit
 
-from todo_sync_protocol import MAX_HISTORY_BYTES
+from todo_sync_protocol import MAX_REQUEST_BYTES
 
 
 class AccountError(Exception):
@@ -56,7 +56,7 @@ class AccountClient:
 
     @staticmethod
     def _request(url: str, data: dict | None = None, token: str = "") -> tuple[int, dict]:
-        """Send one bounded JSON request without following redirects.
+        """Send JSON without redirects and collect complete sync records.
 
         Args:
             url: Validated Firebase or service URL.
@@ -72,12 +72,32 @@ class AccountClient:
         headers = {"Content-Type": "application/json"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
+            headers["Accept"] = "application/x-ndjson"
         path = target.path + ("?" + target.query if target.query else "")
         try:
             body = json.dumps(data).encode() if data is not None else None
             client.request("POST" if body else "GET", path, body, headers)
             response = client.getresponse()
-            result = json.loads(response.read(MAX_HISTORY_BYTES + 1024))
+            if response.status == 200 and response.headers.get_content_type() == "application/x-ndjson":
+                def read_record():
+                    line = response.readline(MAX_REQUEST_BYTES + 1)
+                    if not line.endswith(b"\n"):
+                        raise ValueError("Incomplete sync record.")
+                    return json.loads(line)
+
+                result = read_record()
+                if not isinstance(result, dict) or "batches" not in result:
+                    raise ValueError("Missing sync header.")
+                for field in ("batches", "ancestors"):
+                    if field in result:
+                        count = result[field]
+                        if type(count) is not int or count < 0:
+                            raise ValueError("Invalid record count.")
+                        result[field] = [read_record() for _ in range(count)]
+                if response.read(1):
+                    raise ValueError("Unexpected sync records.")
+            else:
+                result = json.loads(response.read(MAX_REQUEST_BYTES))
             if not isinstance(result, dict):
                 raise ValueError("Invalid response")
             return response.status, result
@@ -159,7 +179,7 @@ class AccountClient:
                                  "Check its status before retrying. Your local work is saved.")
             raise AccountError("Sync conflict. Keep both copies for review. No local work was replaced.")
         if status == 413:
-            raise SyncPaused("The pilot library is full. Changes are still saved locally.")
+            raise SyncPaused("This upload is too large. Changes are still saved locally.")
         if status == 400:
             raise SyncPaused("The service rejected the request. Check the app and service versions.")
         raise AccountError("Sync failed. Local changes are saved. Retry Sync now.")

@@ -6,6 +6,7 @@ from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
 from tests.test_enrollment import MemoryService
 from todo_account import Account
@@ -78,13 +79,29 @@ class PrivateSyncTest(TestCase):
             self.assertEqual(store.review_count, 0)
             with store.sessions.transaction() as db:
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM work_sessions").fetchone()[0], 2)
-        self.assertEqual(len(json.loads(self.service.slot["history"])), 3)
+        self.assertEqual(len(self.service.history), 3)
 
     def test_completed_desktop_reconnects_first(self):
         self.check_nine_hours(self.desktop, self.laptop)
 
     def test_working_laptop_reconnects_first(self):
         self.check_nine_hours(self.laptop, self.desktop)
+
+    def test_split_log_preserves_stale_merge_and_replay_across_many_pages(self):
+        initial = self.service.history
+        with patch("service.history.PAGE_BYTES", 97):
+            self.service.pages.clear()
+            self.service.slot["history"] = json.dumps(initial)
+            del self.service.slot["pages"], self.service.slot["cursor"]
+            self.check_nine_hours(self.desktop, self.laptop)
+            self.assertGreater(len(self.service.pages), 3)
+            self.assertLessEqual(max(len(page["data"]) for page in self.service.pages.values()), 97)
+            self.service.pages.pop(0)
+            # No old pages are needed for an idle poll. A new download must fail closed.
+            self.assertEqual(self.send(self.desktop)[1]["batches"], [])
+            with self.assertRaisesRegex(SyncConflict, "Missing history page"):
+                join_library(self.root / "incomplete.sqlite3", self.slot, self.service, self.owner)
+            self.assertFalse((self.root / "incomplete.sqlite3").exists())
 
     def test_merge_uses_current_local_fields_and_latest_service_order(self):
         desktop, laptop = self.desktop, self.laptop
@@ -159,7 +176,7 @@ class PrivateSyncTest(TestCase):
         self.assertEqual(open_library(self.laptop.path).review_count, 1)
         for store in (self.desktop, self.laptop):
             self.assertEqual(store.get_by_id("task").time_spent_seconds, 7 * 3600)
-        self.assertNotIn("sync_review", self.service.slot["history"])
+        self.assertNotIn("sync_review", json.dumps(self.service.history))
 
     def test_deletion_wins_over_late_work_and_new_device_never_resurrects(self):
         desktop, laptop = self.desktop, self.laptop
@@ -172,14 +189,14 @@ class PrivateSyncTest(TestCase):
         self.sync(laptop)
         self.assertFalse(laptop.items)
         self.assertEqual(laptop.review_count, 2)
-        self.assertNotIn("Do not lose me", self.service.slot["history"])
+        self.assertNotIn("Do not lose me", json.dumps(self.service.history))
         with laptop.sessions.transaction() as db:
             details = [json.loads(row[0]) for row in db.execute("SELECT detail FROM sync_review")]
             self.assertEqual(details[0]["description"], "Do not lose me")
             self.assertEqual(details[1]["ended_at"] - details[1]["started_at"], 7200)
         third = open_library(join_library(self.root / "third.sqlite3", self.slot, self.service, self.owner))
         self.assertFalse(third.items)
-        history = json.loads(self.service.slot["history"])
+        history = self.service.history
         tombstone = history[-1]
         self.assertEqual(tombstone["changes"][0]["kind"], "tombstones")
         with self.assertRaises(ValueError):
@@ -219,7 +236,7 @@ class PrivateSyncTest(TestCase):
         self.sync(self.desktop)
         self.sync(self.laptop)
         self.assertEqual(len(self.laptop.items), 2)
-        self.assertNotIn("work_sessions", self.service.slot["history"])
+        self.assertNotIn("work_sessions", json.dumps(self.service.history))
         self.desktop.toggle_complete("task")
         self.desktop.save()
         self.sync(self.desktop)
@@ -240,8 +257,10 @@ class PrivateSyncTest(TestCase):
         self.laptop.add_from_text("A different task tid:second")
         self.laptop.save()
         self.sync(self.laptop)
-        history = json.loads(self.service.slot["history"])
+        history = self.service.history
         exchange(history, request.batch)  # Simulate acceptance by the version 5 service.
+        del self.service.slot["pages"], self.service.slot["cursor"]
+        self.service.pages.clear()
         self.service.slot["history"] = json.dumps(history)
         path = self.desktop.path
         with sqlite3.connect(path) as db:
@@ -264,7 +283,8 @@ class PrivateSyncTest(TestCase):
         self.assertEqual(upgraded.get_by_id("second").description, "A different task")
         self.sync(self.laptop)
         self.assertEqual(self.laptop.get_by_id("task").description, "After the lost reply")
-        self.assertEqual(len(json.loads(self.service.slot["history"])), 4)
+        self.assertNotIn("history", self.service.slot)
+        self.assertEqual(len(self.service.history), 4)
 
     def test_restoring_a_private_copy_requires_fresh_background_consent(self):
         with self.desktop.sessions.transaction(write=True) as db:

@@ -68,10 +68,9 @@ The client commits received rows, cursor and acknowledgment together.
 
 ## Deliberate limits
 
-- The pilot stores a single bounded JSON history at
-  `accounts/{uid}/pilots/manual-v1`, capped at 256 KiB including past edits.
-  It is separate from the future migration slot. A full history refuses new
-  writes and keeps local edits. This is not a scalable production feed.
+- The pilot stores [paged history](cloud-run.md#storage-and-limits) under
+  `accounts/{uid}/pilots/manual-v1`, separate from the migration slot.
+  The 4 MiB upload limit applies to each batch, not the entire history.
 - Conflicting edits to one task, duplicate text IDs, overlapping work and
   negative balances stop the exchange. Keep both copies for review. There
   is no automatic resolution or deletion yet. Use completion and archive

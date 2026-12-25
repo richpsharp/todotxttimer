@@ -5,11 +5,12 @@ import json
 import os
 
 from firebase_admin import auth, exceptions, firestore
-from flask import Flask, current_app, g, request
+from flask import Flask, Response, current_app, g, request
 from google.api_core.exceptions import AlreadyExists, GoogleAPICallError
 
-from todo_sync_protocol import MAX_HISTORY_BYTES, SyncConflict, exchange, validate_batch
+from todo_sync_protocol import MAX_REQUEST_BYTES, SyncConflict, exchange, validate_batch
 from .access import AccessDenied, account_ref, activate, connect, require_access
+from .history import History
 from .library import library_request, validate_library_request
 
 
@@ -39,11 +40,13 @@ def _sync_private(transaction, owner, batch: dict, *, private: bool) -> dict:
         return library_request(transaction, owner, batch, usage=g.usage)
     pilot = owner.collection("pilots").document("manual-v1")
     snapshot = pilot.get(transaction=transaction)
-    history = json.loads(snapshot.get("history")) if snapshot.exists else []
-    before = len(history)
+    log = History(transaction, pilot, snapshot.to_dict() if snapshot.exists else {}, Counter())
+    if not batch["changes"]:
+        return {"cursor": log.cursor, "batches": log.read(batch["cursor"])}
+    history = log.read()
     result = exchange(history, batch)
-    if len(history) != before:
-        transaction.set(pilot, {"history": json.dumps(history)})
+    if len(history) != log.cursor:
+        log.append(batch, {})
     return result
 
 
@@ -67,15 +70,32 @@ def create_app() -> Flask:
         response.headers["Cache-Control"] = "no-store"
         if server.config["PILOT_USAGE"] and "library_action" in g:
             # Only enum labels and counters, never URLs, headers or record data.
-            server.logger.info("private_usage %s", json.dumps({
+            counters = {
                 "action": g.library_action, "status": response.status_code,
                 "request_bytes": request.content_length or 0,
-                "response_bytes": response.calculate_content_length(),
                 "read_attempts": g.usage["read_attempts"],
                 "writes": g.usage["writes"] if response.status_code == 200 else 0,
                 "deletes": g.usage["deletes"] if response.status_code == 200 else 0,
-            }))
+            }
+            if not response.is_streamed:
+                counters["response_bytes"] = response.calculate_content_length()
+                server.logger.info("private_usage %s", json.dumps(counters))
+            else:
+                stream = response.response
+
+                def measured():
+                    sent = 0
+                    for line in stream:
+                        sent += len(line)
+                        yield line
+                    server.logger.info("private_usage %s", json.dumps(dict(counters, response_bytes=sent)))
+
+                response.response = measured()
         return response
+
+    @server.errorhandler(413)
+    def too_large(_error):
+        return {"error": "batch_too_large"}, 413
 
     @server.errorhandler(exceptions.FirebaseError)
     @server.errorhandler(GoogleAPICallError)
@@ -92,7 +112,7 @@ def create_app() -> Flask:
         if request.endpoint is None:
             return
         if request.endpoint in ("sync", "library"):
-            request.max_content_length = MAX_HISTORY_BYTES + 1024
+            request.max_content_length = MAX_REQUEST_BYTES
         if request.args or (request.method != "POST" and request.get_data()):
             return {"error": "invalid_request"}, 400
         scheme, _, token = request.headers.get("Authorization", "").partition(" ")
@@ -139,7 +159,7 @@ def create_app() -> Flask:
         try:
             process = firestore.transactional(_sync_private)
             try:
-                return process(db.transaction(), g.owner, batch, private=private)
+                result = process(db.transaction(), g.owner, batch, private=private)
             except AlreadyExists:
                 if not private or batch["action"] != "claim":
                     raise
@@ -147,9 +167,27 @@ def create_app() -> Flask:
                 if slot.get("manifest") != batch["manifest"]:
                     raise SyncConflict("Another installation owns this slot.") from None
                 return slot
+            if "batches" in result and request.headers.get("Accept") == "application/x-ndjson":
+                # Count the rows up front so even a clean EOF between records
+                # cannot be mistaken for a complete receipt. No DB locks in flight.
+                batches = result.pop("batches")
+                ancestors = result.pop("ancestors", None)
+                result["batches"] = len(batches)
+                if ancestors is not None:
+                    result["ancestors"] = len(ancestors)
+
+                def records():
+                    yield json.dumps(result) + "\n"
+                    for entry in batches:
+                        yield json.dumps(entry) + "\n"
+                    for row in ancestors or ():
+                        yield json.dumps(row) + "\n"
+
+                return Response(records(), mimetype="application/x-ndjson")
+            return result
         except SyncConflict:
             return {"error": "conflict"}, 409
         except OverflowError:
-            return {"error": "pilot_full"}, 413
+            return {"error": "batch_too_large"}, 413
 
     return server

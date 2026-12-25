@@ -129,6 +129,9 @@ Firebase packages or Java.
 The [two-computer pilot](docs/multi-device-pilot.md) adds opt-in startup
 choices, review of changed originals and backup recovery. Normal startup
 is unchanged while the hosted trial and cost review are pending.
+The [Cloud Run walkthrough](docs/cloud-run.md) covers creating the
+database, previewing deployment, issuing a test invitation and verifying
+sync on two computers. Merging or launching the desktop does not deploy it.
 
 ## Protected lists
 

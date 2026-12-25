@@ -25,10 +25,28 @@ class MemoryService:
 
     def __init__(self):
         self.slot = None
+        self.pages = {}
         self.owner = Mock()
         self.ref = self.owner.collection.return_value.document.return_value
-        self.cancelled = self.ref.collection.return_value.document.return_value
+        self.ref.collection.side_effect = {"cancelled": Mock(), "history_pages": Mock()}.__getitem__
+        self.cancelled = self.ref.collection("cancelled").document.return_value
         self.cancelled.get.return_value.exists = False
+        self.ref.collection("history_pages").document.side_effect = self.page
+
+    def page(self, key):
+        ref = Mock(index=int(key))
+        snapshot = ref.get.return_value
+        snapshot.exists = ref.index in self.pages
+        snapshot.get.side_effect = lambda field: self.pages[ref.index][field]
+        return ref
+
+    @property
+    def history(self):
+        """Expose the persisted batches for assertions, not the service response."""
+        if "history" in self.slot:
+            return json.loads(self.slot["history"])
+        payload = b"".join(self.pages[i]["data"] for i in range(self.slot["pages"]))
+        return [json.loads(line) for line in payload.splitlines()]
 
     def sync(self, account, data, *, private):
         assert private
@@ -41,8 +59,10 @@ class MemoryService:
         if ref == self.cancelled:
             self.cancelled.get.return_value.exists = True
             return
-        assert ref == self.ref
-        self.slot = deepcopy(data)
+        if ref == self.ref:
+            self.slot = deepcopy(data)
+        else:
+            self.pages[ref.index] = data
 
     def create(self, ref, data):
         if self.slot is None:
@@ -50,10 +70,7 @@ class MemoryService:
         elif self.slot["manifest"] != data["manifest"]:
             raise SyncConflict("Another installation won.")
         else:
-            data.update({k: v for k, v in self.slot.items() if k != "history"})
-
-    def update(self, ref, data):
-        self.slot.update(data)
+            data.update({k: v for k, v in self.slot.items() if k not in ("history", "cursor", "pages")})
 
     def delete(self, ref):
         self.slot = None
@@ -127,7 +144,7 @@ class EnrollmentTest(TestCase):
         self.assertEqual(self.sync(desktop), (0, 1))
         self.assertEqual(self.sync(desktop), (0, 0))
         self.assertEqual(desktop.get_by_id("new").description, "From laptop")
-        self.assertEqual(len(json.loads(self.service.slot["history"])), 3)
+        self.assertEqual(len(self.service.history), 3)
 
     def test_active_timer_is_recovered_only_by_importer(self):
         close = datetime.now().astimezone().replace(microsecond=0) - timedelta(minutes=1)
@@ -252,5 +269,5 @@ class EnrollmentTest(TestCase):
         self.assertTrue(open_library(self.path).private_library)
         marker.unlink()
         activate_import(journal, publish_import(journal, self.service, self.account))
-        self.assertEqual(len(json.loads(self.service.slot["history"])), 1)
+        self.assertEqual(len(self.service.history), 1)
         self.assertEqual(json.loads(marker.read_text())["library_id"], slot["manifest"]["library"])

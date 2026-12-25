@@ -240,7 +240,7 @@ class ManualSyncTest(TestCase):
         self.assertEqual(apply_sync(b, request, response), (1, 2))
         self.assertFalse(b.sync_pending)
 
-    def test_full_history_never_partially_accepts_a_batch_or_blocks_existing_receipts(self):
+    def test_oversized_batch_never_partially_commits_or_blocks_existing_receipts(self):
         a = self.desktop
         self.sync(a)
         a.add_from_text("First tid:t")
@@ -250,7 +250,7 @@ class ManualSyncTest(TestCase):
         a.add_from_text("Second tid:s")
         a.save()
         request = prepare_sync(a, self.client, self.owner)
-        with patch("todo_sync_protocol.MAX_HISTORY_BYTES", len(json.dumps(self.history))):
+        with patch("todo_sync_protocol.MAX_BATCH_BYTES", 1):
             with self.assertRaises(OverflowError):
                 exchange(self.history, request.batch)
             self.assertEqual(exchange(self.history, accepted)["cursor"], 1)

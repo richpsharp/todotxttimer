@@ -295,7 +295,7 @@ class UpgradePilotTest(DesktopFixture):
         self.assertIn(str(laptop), app.legacy_review)
         self.assertTrue(app.legacy_review_button.grid_info())
         self.assertEqual(app.store.get_by_id("work").description, "From the desktop")
-        self.assertEqual(len(json.loads(service.slot["history"])), 1)
+        self.assertEqual(len(service.history), 1)
 
     def test_paused_desktop_cannot_start_a_saved_but_unclaimed_import(self):
         app = self.app
@@ -415,7 +415,7 @@ class AccountDesktopTest(DesktopFixture):
             self.assertIsNone(app.deleted_task)
             self.assertFalse(app.store.items)
             app.sync_now()
-            self.assertEqual(json.loads(service.slot["history"])[-1]["changes"][0]["kind"], "tombstones")
+            self.assertEqual(service.history[-1]["changes"][0]["kind"], "tombstones")
 
     def test_lost_publication_reply_and_missing_candidate_offer_download_not_import(self):
         app = self.app
@@ -472,7 +472,7 @@ class AccountDesktopTest(DesktopFixture):
             app.quick_add_var.set("After publication tid:second")
             app.quick_add()
             app.sync_now()
-            self.assertEqual(len(json.loads(service.slot["history"])), 2)
+            self.assertEqual(len(service.history), 2)
         self.assertNotIn("secret", app.config_store.path.read_text())
         with patch("todo_account.AccountClient.from_environment", side_effect=AssertionError):
             app = self.restart()

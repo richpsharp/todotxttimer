@@ -11,6 +11,7 @@ from google.api_core.exceptions import AlreadyExists, FailedPrecondition
 from google.auth.credentials import AnonymousCredentials
 from google.cloud.firestore_v1 import DocumentReference
 
+from todo_sync_protocol import MAX_REQUEST_BYTES
 from .access import AccessDenied, account_ref, activate, connect
 from .admin import issue_code
 from .api import create_app
@@ -128,6 +129,22 @@ class AccessTest(unittest.TestCase):
             self.assertEqual(response.json, {"error": "verify_email"})
         db.collection.return_value.document.return_value.get.assert_not_called()
         db.batch.assert_not_called()
+
+    def test_public_endpoint_denies_anonymous_requests_and_limits_body_size(self):
+        db = Mock()
+        with patch("service.api.connect", return_value=("app", db)):
+            api = create_app().test_client()
+        self.assertEqual(api.get("/v1/account").json, {"error": "sign_in_required"})
+        verified = {"uid": "actual", "email": "tester@example.test", "email_verified": True}
+        with patch("service.api.auth.verify_id_token", return_value=verified):
+            for route, size in (("/v1/activate", 2048), ("/v1/library", MAX_REQUEST_BYTES),
+                                ("/v1/pilot/sync", MAX_REQUEST_BYTES)):
+                self.assertEqual(api.post(route, json={}).status_code, 401)
+                response = api.post(route, json={"data": "x" * size},
+                                    headers={"Authorization": "Bearer test"})
+                self.assertEqual(response.status_code, 413)
+                self.assertEqual(response.json, {"error": "batch_too_large"})
+        db.transaction.assert_not_called()
 
     def test_api_rechecks_grant_and_does_not_trust_claims_in_the_body(self):
         db = Mock()
