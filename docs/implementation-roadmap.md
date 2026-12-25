@@ -32,6 +32,7 @@ users on text until Phase 2 passes. No account required for local work.
 | 9 | [Coordinated migration and laptop connection](private-upgrade.md) | Two devices race with stale files and no marker. One import publishes. Join without re-importing the archive, balances or active timer. Also enroll a local-only library without rereading its original files. |
 | 10 | [Background sync, offline merge and deletion handling](offline-sync.md) | Disconnect both devices, add 1 h and 3 h to 5 h, complete on one, reconnect in either order. Expect 9 h and completed. Repeat, then test overlaps, edited text, deletion and loss of access. |
 | 11 | [Multi-device pilot and user upgrade prompts](multi-device-pilot.md) | Run the walkthrough below with real test accounts, including recovery, and measure service cost. Make upgrade discoverable only after the pilot passes. |
+| 11.1 | [Cloud Run setup and paged sync history](cloud-run.md) | Preview an isolated deployment, verify access with test accounts, and sync beyond one Firestore document. Complete the hosted step 11 checks before rollout. |
 
 ### Release rehearsal
 

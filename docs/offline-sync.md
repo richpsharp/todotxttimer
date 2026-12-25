@@ -51,7 +51,8 @@ at the previous cursor. The app compares those versions with current local
 rows, commits the merged rows, review evidence and cursor together, then
 tries one immediate upload. Another race can leave changes pending for the
 next exchange. Lost responses retry the exact frozen operation, including
-after restart. The 256 KiB total history limit still applies.
+after restart. [Step 11.1](cloud-run.md#storage-and-limits) stores receipts
+across multiple Firestore documents and streams catch-up downloads.
 
 | Situation | Result |
 | --- | --- |

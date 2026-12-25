@@ -7,6 +7,9 @@ and disposable profiles, not your daily settings or real tasks.
 
 ## Choose a project
 
+For a guided Windows deployment, use the [Cloud Run walkthrough](cloud-run.md).
+It includes the setup below. Do not deploy twice.
+
 You can start with the **empty Firebase project you intend to keep**. It
 must be dedicated to TodoTimerTXT, not a project with other apps or data.
 Use an invitation for a new **test login**. Sign into that same test account
@@ -96,7 +99,7 @@ One run of this scenario (not the full test suite) reported:
 
 | Private API requests | Document read attempts | Writes | Deletes | Request body bytes | Response body bytes |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 17 | 38 | 10 | 0 | 11,203 | 23,786 |
+| 17 | 48 | 19 | 0 | 11,203 | 25,182 |
 
 For the hosted trial, enable `TODOTIMER_PILOT_USAGE=1` on the API only.
 The `private_usage` log records validated library actions, HTTP status,
@@ -108,7 +111,9 @@ access before validation, transport overhead and hosting. Retries and
 payload sizes vary. The synthetic week does not include all-day polling:
 one connected, signed-in device checking every minute for eight hours
 would make about 480 idle checks, normally two reads each, before edits.
-The [256 KiB history limit](private-upgrade.md) also still applies.
+With [paged history](cloud-run.md#storage-and-limits), writes update the
+list metadata and affected pages. The pre-11.1 run used 38 reads and
+10 writes. Compare both before projecting costs.
 
 ## Hosted sign-off checklist
 

@@ -68,9 +68,9 @@ The authenticated `/v1/library` endpoint checks access in the same transaction
 as each operation against `accounts/{uid}/libraries/private`. Publication
 compares the attempt and snapshot digest, then writes the complete initial
 batch and published state together. No partially uploaded list is visible.
-The pilot keeps the step 8 **256 KiB total history limit**, including the
-opening snapshot and later edits. Larger imports fail before reservation;
-there is no multi-batch upload. [Step 10](offline-sync.md) adds offline
+[Step 11.1](cloud-run.md#storage-and-limits) separates the 4 MiB per-upload
+limit from the growing history. Oversized opening snapshots fail before
+reservation. [Step 10](offline-sync.md) adds offline
 reconciliation, synced deletions and optional background sync. Keep real
 data local until the [rollout gates](implementation-roadmap.md)
 pass. Stopping a disposable emulator can erase all of its server state.
