@@ -30,8 +30,12 @@ list and its configured archive. Nothing is upgraded until you choose.
 
 After upgrading, the status bar shows **Local list**. Tasks, archive and
 time are saved together on this computer, even offline. The app reopens
-the local list automatically. Generating an OpenAI report still requires
-network access.
+the local list automatically. No account, API key or shell setup is needed
+to manage tasks. Updates and optional OpenAI reports still use the network.
+
+**Already using a local list on `multiuser`?** Back it up first. Switch only
+to a release with local list support. [Follow these steps](docs/migration.md#switching-from-multiuser)
+instead of importing your old text files a second time.
 
 **Automatic backups** go beside your original text list. For example,
 `work.txt` gets a snapshot named `work_backup_2026_12_23_09_30_00.sqlite3`.
@@ -45,13 +49,14 @@ the folder can read the entire backup, including the archive and timer
 history. If a backup fails, your work is still saved locally. The status
 bar shows a warning and the app retries automatically.
 
-**File → Back up local list** creates a timestamped copy. Use **File →
-Open local list** to open a [restored copy](#rehearse-an-upgrade).
+**File → Back up local list** creates a timestamped copy. **File →
+Restore a backup** verifies a snapshot and opens a new local copy without
+replacing the backup or the current database.
 **File → New local list** starts an empty list without changing the current
 one. New and separately restored lists have no original folder, so use
 manual backups for them. Keep active local lists outside synced folders.
 To work on a different text list, stop the timer and open an unmarked text file.
-See [desktop recovery](docs/migration.md#desktop-pilot-step-5).
+See [desktop recovery](docs/migration.md#desktop-upgrade).
 
 ## Work with tasks
 
@@ -138,7 +143,7 @@ Git is optional. **Help → Update Source** selects a configured remote (default
 remembers the choice in `config.json` and checks it immediately. **Defaults**
 restores `origin`, `main` and startup checks.
 
-For example, keep `origin` and choose `multiuser` to try that branch. Check
+For normal updates keep `origin` and choose `main`. Check
 the repository and commit before confirming: the app will switch branches
 and run that code. Canceling leaves the checkout unchanged. Startup checks
 only run on the selected local branch; **Help → Check for Updates** can

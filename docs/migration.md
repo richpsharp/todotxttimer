@@ -2,7 +2,21 @@
 
 [Local database schema](database-schema.md)
 
-## Desktop pilot (step 5)
+## Switching from multiuser
+
+1. If the status bar says **Local list**, stop any active timer or resolve
+   its recovery prompt. Choose **File > Back up local list** and keep the
+   snapshot. If the list is connected to sync or enrollment is unfinished,
+   stay on `multiuser`. This version does not detach or downgrade those lists.
+2. After local list support is merged into `main`, choose **Help > Update
+   Source**, select `origin` and `main`, and check the offered commit before
+   restarting. Older text-only releases ignore the migration marker.
+3. Check for **Local list**, your latest tasks and the expected timer totals.
+   The local version 4 database opens in place. Do not re-import the text
+   files or remove the marker. If the list is missing, locate the original
+   database or use **File > Restore a backup**.
+
+## Desktop upgrade
 
 The [guided upgrade](../README.md#upgrade-your-task-list) is for one
 computer. For testing, select disposable copies of **both** the task list
@@ -17,7 +31,7 @@ unique timestamped destination under `TodoTimerTXT/lists` in the user's
 local data folder: `%LOCALAPPDATA%` on Windows, `~/Library/Application Support`
 on macOS, or `$XDG_DATA_HOME` (default `~/.local/share`) on Linux.
 
-1. After confirmation, the app runs the step 4 checks and snapshots. If
+1. After confirmation, the app checks and snapshots the source files. If
    staging or verification fails, the text list stays active. Only after
    verification does the app save the attempt ID in `pending_migration`
    and the target in `sqlite_file` before promotion. No text path is repurposed.
@@ -30,11 +44,12 @@ on macOS, or `$XDG_DATA_HOME` (default `~/.local/share`) on Linux.
    Routine restarts offer the saved close or idle decision once.
 4. If interrupted after confirmation was recorded, restart or choose
    **File > Reload** to finish the same attempt. A changed source or marker
-   blocks completion. Keep both versions for review. A separate restored
-   library can be opened with **File > Open local list**; this does not
-   remove any marker.
+   blocks completion. Keep both versions for review. The app also stops
+   if it finds an adjacent Dropbox conflicted copy during upgrade.
 5. A missing, invalid or replaced library is not recreated. Locate the
-   correct database or restore a backup to a new file. The app never
+   correct database or use **File > Restore a backup** to make a new local
+   copy. When the original identity is known, a snapshot of a different
+   library is rejected. Newer work is not merged into a restore. The app never
    silently resumes the old text list. If another window has saved newer
    work, reload before editing again.
 
@@ -104,7 +119,11 @@ To test on a **disposable list**:
 The checks cannot lock out another computer or make two file replacements
 atomic. A delayed marker or one arriving after the final check can still
 leave divergent copies. Keep the originals and review recovery copies
-before combining work.
+before combining work. For upgraded lists with a local journal, the app
+periodically compares the original text files to the saved fingerprints.
+**Review old files** names any changed or unavailable originals. No work is
+imported automatically: compare time changes against the pre-upgrade snapshot
+and the local sessions before adding time to avoid counting it twice.
 
 ## Local upgrade rehearsal (step 4)
 
