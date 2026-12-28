@@ -111,6 +111,38 @@ class LibraryTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT priority FROM tasks WHERE tid='a'").fetchone(), ("AAA",))
             self.assertEqual(db.execute("SELECT revision FROM desktop_library").fetchone(), (8,))
 
+    def test_connected_databases_are_not_local_even_with_the_same_version(self):
+        store = open_library(self.path, create=True)
+        store.add_from_text("Local tid:one")
+        store.save()
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("CREATE TABLE sync_pilot (singleton INTEGER PRIMARY KEY)")
+        for version in (4, 5, 6):
+            with self.subTest(version=version):
+                with closing(sqlite3.connect(self.path)) as db, db:
+                    db.execute(f"PRAGMA user_version={version}")
+                before = self.path.read_bytes()
+                with self.assertRaisesRegex(TodoFormatError, "multiuser"):
+                    open_library(self.path)
+                with self.assertRaisesRegex(TodoFormatError, "multiuser"):
+                    store.sessions.start("one", self.now)
+                with self.assertRaisesRegex(TodoFormatError, "multiuser"):
+                    copy_database(self.path, self.folder / "restore.sqlite3", restore=True)
+                self.assertEqual(self.path.read_bytes(), before)
+                self.assertFalse((self.folder / "restore.sqlite3").exists())
+
+    def test_conflict_copy_blocks_import_and_promotion(self):
+        conflict = self.folder / "trial (Laptop's conflicted copy).txt"
+        conflict.touch()
+        with self.assertRaisesRegex(TodoFormatError, "conflicted copy"):
+            stage_upgrade(self.todo, self.path, as_of=self.now)
+        conflict.unlink()
+        stage_upgrade(self.todo, self.path, as_of=self.now)
+        conflict.touch()
+        with self.assertRaisesRegex(TodoFormatError, "conflicted copy"):
+            promote_upgrade(self.path)
+        self.assertFalse(self.path.exists())
+
     def test_private_tags_are_stable_within_but_not_between_libraries(self):
         store = open_library(self.path, create=True)
         store.add_from_text("Plan +Work +work tid:a")

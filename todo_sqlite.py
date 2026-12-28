@@ -19,7 +19,8 @@ from todo_core import (
     serialize_todo_line,
 )
 from todo_sessions import (
-    DESKTOP_VERSIONS, SESSION_SCHEMA, SESSION_VERSIONS, import_time_state, recorded_time,
+    DESKTOP_VERSIONS, SESSION_SCHEMA, SESSION_VERSIONS, import_time_state, local_schema_version,
+    recorded_time,
 )
 
 
@@ -173,7 +174,7 @@ def export_files(database_path: Path, output_dir: Path) -> tuple[Path, Path]:
     with ExitStack() as rollback, closing(sqlite3.connect(uri, uri=True)) as database:
         database.row_factory = sqlite3.Row
         database.execute("BEGIN")
-        version = database.execute("PRAGMA user_version").fetchone()[0]
+        version = local_schema_version(database)
         if version == SCHEMA_VERSION:
             query = "SELECT * FROM tasks WHERE archived = ? ORDER BY line_number"
         elif version in SESSION_VERSIONS:

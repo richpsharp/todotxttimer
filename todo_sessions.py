@@ -111,6 +111,27 @@ class Recovery:
     cutoff: datetime
 
 
+def local_schema_version(db: sqlite3.Connection) -> int:
+    """Read the schema inside the caller's transaction before using a local list.
+
+    Args:
+        db: Open connection to a candidate task database.
+
+    Returns:
+        The SQLite user version to check against the caller's supported versions.
+
+    Raises:
+        TodoFormatError: The database has an experimental sync binding. Early
+            connected lists still used the same version as ordinary local lists.
+    """
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_pilot'").fetchone():
+        raise TodoFormatError(
+            "This list was connected to sync. Reopen it with the multiuser version. "
+            "Only local lists are supported here."
+        )
+    return db.execute("PRAGMA user_version").fetchone()[0]
+
+
 def _instant(value: datetime) -> int:
     """Return whole UTC seconds, requiring an explicit time zone."""
     if value.utcoffset() is None:
@@ -300,7 +321,7 @@ class SessionStore:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys = ON")
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-            version = db.execute("PRAGMA user_version").fetchone()[0]
+            version = local_schema_version(db)
             if version in DESKTOP_VERSIONS:
                 identity, revision = db.execute("SELECT id, revision FROM desktop_library").fetchone()
                 if self.library_id and (identity, revision) != (self.library_id, self.revision):

@@ -19,7 +19,8 @@ from todo_core import (
     AppConfig, TodoFormatError, TodoStore, check_legacy_file, format_timestamp, parse_timestamp,
 )
 from todo_sessions import (
-    DESKTOP_VERSION, DESKTOP_VERSIONS, SESSION_VERSION, SESSION_VERSIONS, recorded_time,
+    DESKTOP_VERSION, DESKTOP_VERSIONS, SESSION_VERSION, SESSION_VERSIONS, local_schema_version,
+    recorded_time,
 )
 from todo_sqlite import SCHEMA_VERSION, import_files
 
@@ -57,7 +58,7 @@ def _check_sidecars(path: Path) -> None:
 
 def verify_database(db: sqlite3.Connection) -> int:
     """Check the library format, SQLite integrity, relationships and pending timer."""
-    version = db.execute("PRAGMA user_version").fetchone()[0]
+    version = local_schema_version(db)
     if version not in (SCHEMA_VERSION, *SESSION_VERSIONS):
         raise TodoFormatError(f"Unsupported schema version {version}.")
     if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
@@ -104,6 +105,7 @@ def verify_database(db: sqlite3.Connection) -> int:
 def copy_database(
     source: Path, destination: Path, *, restore: bool = False,
     expected_library: tuple[str, int] | None = None,
+    expected_id: str = "",
 ) -> Path:
     """Back up or restore a consistent SQLite snapshot to a new path.
 
@@ -114,6 +116,7 @@ def copy_database(
             sessions retain their original device and worker IDs.
         expected_library: The (desktop library ID, revision) to require for
             automatic and pre-upgrade snapshots.
+        expected_id: Identity of the list being restored. Older revisions are allowed.
 
     Returns:
         The verified destination path.
@@ -135,6 +138,9 @@ def copy_database(
         with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)) as original:
             original.execute("BEGIN")
             version = verify_database(original)
+            if expected_id and (version not in DESKTOP_VERSIONS or
+                    original.execute("SELECT id FROM desktop_library").fetchone()[0] != expected_id):
+                raise TodoFormatError("This backup belongs to a different library.")
             if expected_library is not None and (
                 version not in DESKTOP_VERSIONS or original.execute(
                     "SELECT id, revision FROM desktop_library"
@@ -232,6 +238,17 @@ def _verify_import(
         raise TodoFormatError("Unexpected pending timer recovery.")
 
 
+def check_import_source(path: Path) -> None:
+    """Block upgrades when a marker or unresolved Dropbox conflict copy exists."""
+    check_legacy_file(path)
+    prefix = path.stem.casefold() + " ("
+    if any(sibling.name.casefold().startswith(prefix)
+           and "conflicted copy" in sibling.name.casefold()
+           and sibling.suffix.casefold() == path.suffix.casefold()
+           for sibling in path.parent.iterdir()):
+        raise TodoFormatError(f"Review the conflicted copy of {path.name} before importing.")
+
+
 def _verify_sources(journal: Path, manifest: dict) -> None:
     """Reject changed originals, damaged snapshots and markers received since staging."""
     for name, entry in manifest["sources"].items():
@@ -241,7 +258,7 @@ def _verify_sources(journal: Path, manifest: dict) -> None:
         if _file_digest(snapshot) != entry["sha256"]:
             raise TodoFormatError(f"Damaged upgrade snapshot: {snapshot}")
         original = Path(entry["path"])
-        check_legacy_file(original)
+        check_import_source(original)
         if _file_digest(original) != entry["sha256"]:
             raise TodoFormatError(f"Source changed since staging: {original}. Review both copies.")
 
@@ -287,7 +304,7 @@ def stage_upgrade(
     contents = {}
     for name, path in paths.items():
         if path is not None:
-            check_legacy_file(path)
+            check_import_source(path)
             contents[name] = path.read_bytes()
     request = {
         "destination": str(database_path.absolute()),

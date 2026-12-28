@@ -45,7 +45,7 @@ from todo_core import (
 )
 from todo_report import generate_openai_report, report_tasks_in_range
 from todo_library import SQLiteStore, mark_converted_list, open_library
-from todo_upgrade import copy_database, promote_upgrade, stage_upgrade
+from todo_upgrade import _file_digest, copy_database, promote_upgrade, stage_upgrade
 
 APP_TITLE = "TodoTimerTXT"
 DEFAULT_IDLE_TIMEOUT_MINUTES = 10
@@ -1819,6 +1819,8 @@ class TodoTimerApp:
         self.active_without_timer_prompt_open = False
         self.active_without_timer_prompt_shown = False
         self.external_todo_change_prompt_open = False
+        self.checking_originals = False
+        self.legacy_review = ""
         self.next_external_todo_check_at = (
             datetime.now() + timedelta(seconds=EXTERNAL_TODO_CHECK_SECONDS)
         )
@@ -1865,6 +1867,11 @@ class TodoTimerApp:
         last_file = self.config.last_file.strip()
         if self.config.sqlite_file:
             self.open_sqlite(Path(self.config.sqlite_file), startup=True)
+        elif self.config.sqlite_library_id or self.config.pending_migration:
+            self.migration_blocked = True
+            self.status_var.set(
+                "Local list path missing. Use File > Open local list or Restore a backup."
+            )
         elif last_file:
             self.open_file(last_file)
         worked_today_date_changed = (
@@ -1887,7 +1894,7 @@ class TodoTimerApp:
             self.offer_list_upgrade(startup=True)
         if isinstance(self.store, SQLiteStore):
             self.recover_sqlite_timer()
-        elif not self.config.sqlite_file and not self.legacy_file_blocked():
+        elif not self.config.sqlite_file and not self.migration_blocked and not self.legacy_file_blocked():
             self.restore_daily_timers()
             self.recover_left_running_timer()
             if self.store.running_items() or worked_today_date_changed:
@@ -2021,6 +2028,7 @@ class TodoTimerApp:
         file_menu.add_command(label="New local list...", command=lambda: self.choose_sqlite("new"))
         file_menu.add_command(label="Open local list...", command=lambda: self.choose_sqlite("open"))
         file_menu.add_command(label="Back up local list...", command=lambda: self.choose_sqlite("backup"))
+        file_menu.add_command(label="Restore a backup...", command=lambda: self.choose_sqlite("restore"))
         file_menu.add_separator()
         file_menu.add_command(label="Exit", command=self.on_close)
         menu.add_cascade(label="File", menu=file_menu)
@@ -2488,6 +2496,12 @@ class TodoTimerApp:
             ),
         )
         self.archive_status_tooltip = ToolTip(self.archive_status_label)
+        self.legacy_review_button = ttk.Button(
+            connection_frame, text="Review old files",
+            command=lambda: messagebox.showwarning(APP_TITLE, self.legacy_review, parent=self.root),
+        )
+        self.legacy_review_button.grid(row=0, column=3, padx=(10, 0))
+        self.legacy_review_button.grid_remove()
 
     def layout_session(self, event: tk.Event) -> None:
         # At large text sizes, put the actions beside the detail line to leave room for the title.
@@ -2668,7 +2682,7 @@ class TodoTimerApp:
         self.last_app_activity_at = datetime.now()
 
     def sync_config_from_state(self) -> None:
-        if not self.config.sqlite_file:
+        if not self.config.sqlite_file and not self.migration_blocked:
             self.config.last_file = self.path_var.get().strip()
             self.config.archive_file = self.archive_path_var.get().strip()
         self.config.project_filter = self.project_filter_var.get().strip()
@@ -2997,12 +3011,12 @@ class TodoTimerApp:
         return True
 
     def check_for_external_todo_changes_if_due(self) -> None:
-        """Periodically checks for todo.txt edits made outside the app."""
+        """Check active text edits or warn about edits to retired files without importing them."""
         if (
-            isinstance(self.store, SQLiteStore)
-            or self.store.path is None
+            self.store.path is None
             or self.migration_blocked
             or self.external_todo_change_prompt_open
+            or self.checking_originals
             or datetime.now() < self.next_external_todo_check_at
         ):
             return
@@ -3010,6 +3024,47 @@ class TodoTimerApp:
         self.next_external_todo_check_at = (
             datetime.now() + timedelta(seconds=EXTERNAL_TODO_CHECK_SECONDS)
         )
+        if isinstance(self.store, SQLiteStore):
+            store = self.store
+            journal = store.backup_journal
+            if not journal or not self.config.last_file:
+                return
+            paths = {"todo": self.config.last_file, "archive": self.config.archive_file}
+
+            def compare():
+                # Read only the configured originals, never a path supplied by a marker.
+                sources = json.loads((journal / "manifest.json").read_text(encoding="utf-8"))["sources"]
+                changes = []
+                for name, filename in paths.items():
+                    original = sources[name]
+                    if not filename or not original:
+                        continue
+                    path = Path(filename).absolute()
+                    if path != Path(original["path"]):
+                        continue
+                    if not path.is_file():
+                        changes.append(f"Unavailable: {path}")
+                    elif _file_digest(path) != original["sha256"]:
+                        changes.append(f"Changed: {path}")
+                return "\n".join(changes)
+
+            def finished(result):
+                self.checking_originals = False
+                if self.store is not store:
+                    return
+                if result:
+                    self.legacy_review = (
+                        f"{result}\n\nYour local list has not been changed. "
+                        "Compare the original files with your backup before adding missing work."
+                    )
+                    self.legacy_review_button.grid()
+                else:
+                    self.legacy_review = ""
+                    self.legacy_review_button.grid_remove()
+
+            self.checking_originals = True
+            self.run_in_background(compare, finished)
+            return
         if self.legacy_file_blocked() or self.store.has_unsaved_changes:
             return
         change = self.todo_shadow.detect_external_change(
@@ -3571,10 +3626,10 @@ class TodoTimerApp:
         """Select or back up a local list outside the guided upgrade flow.
 
         Args:
-            action: File menu command: new, open or backup.
+            action: File menu command: new, open, restore or backup.
         """
         if self.config.pending_migration:
-            if action != "open":
+            if action not in ("open", "restore"):
                 self.status_var.set("Finish upgrading with File > Reload, or open a restored list.")
                 return
             if not messagebox.askyesno(
@@ -3605,8 +3660,9 @@ class TodoTimerApp:
             "parent": self.root, "filetypes": [("TodoTimerTXT list", "*.sqlite3 *.db")],
             "initialdir": str(folder if folder.is_dir() else self.config_store.path.parent),
         }
-        if action == "open":
-            path = filedialog.askopenfilename(title="Open local list", **options)
+        if action in ("open", "restore"):
+            title = "Select a backup to restore" if action == "restore" else "Open local list"
+            path = filedialog.askopenfilename(title=title, **options)
         else:
             path = filedialog.asksaveasfilename(
                 title="Create a local list outside Dropbox",
@@ -3614,6 +3670,24 @@ class TodoTimerApp:
                 confirmoverwrite=False, **options,
             )
         if not path or not self.confirm_pending_edits():
+            return
+        if action == "restore":
+            if not messagebox.askyesno(
+                APP_TITLE, f"Restore {Path(path).name} to a new local list?\n\n"
+                "The backup and your current list will be kept. The restored copy "
+                "will not include work recorded after the backup.",
+                default=messagebox.NO, parent=self.root,
+            ):
+                return
+            stamp = datetime.now().strftime("%Y_%m_%d_%H_%M_%S")
+            destination = folder / f"restored_{uuid.uuid4().hex[:8]}_{stamp}.sqlite3"
+            try:
+                copy_database(Path(path), destination, restore=True,
+                              expected_id=self.config.sqlite_library_id)
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                messagebox.showerror(APP_TITLE, f"Could not restore this backup.\n{exc}", parent=self.root)
+                return
+            self.open_sqlite(destination)
             return
         self.open_sqlite(Path(path), action=action)
 
@@ -3680,6 +3754,9 @@ class TodoTimerApp:
                 self.config_store.save(updated)
             self.config = updated
             self.store = library
+            self.legacy_review = ""
+            self.legacy_review_button.grid_remove()
+            self.next_external_todo_check_at = datetime.min
             self.last_stopped = self.deleted_task = self.hidden_addition = None
             self.undo_button.grid_remove()
             self.check_in_prompt_buckets.clear()
@@ -3824,14 +3901,15 @@ class TodoTimerApp:
             if not self.confirm_pending_edits():
                 return
             external_change = self.todo_shadow.detect_external_change(path)
-            target = TodoStore() if self.config.sqlite_file else self.store
+            leaving_local_list = self.config.sqlite_file or self.config.sqlite_library_id
+            target = TodoStore() if leaving_local_list else self.store
             if external_change is None:
                 target.load(path)
             else:
                 target.load_content(
                     external_change.todo_path, external_change.disk_content
                 )
-            if self.config.sqlite_file:
+            if leaving_local_list:
                 self.back_up_local_list(final=True)
                 previous = Path(self.config.last_file)
                 same_list = previous.resolve() == Path(path).resolve()
@@ -3858,6 +3936,8 @@ class TodoTimerApp:
             messagebox.showerror(APP_TITLE, f"Could not open {path}.\n{exc}", parent=self.root)
             return
         self.migration_blocked = False
+        self.legacy_review = ""
+        self.legacy_review_button.grid_remove()
         self.restore_daily_timers()
         self.path_var.set(str(Path(path)))
         self.config.last_file = str(Path(path))

@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 from todo_core import TodoStore, format_timestamp
 from todo_library import SQLiteStore, open_library
 from todo_report import report_tasks_in_range
+from todo_upgrade import copy_database
 
 App = run_path(str(Path(__file__).resolve().parents[1] / "todo_timer.pyw"))["TodoTimerApp"]
 
@@ -38,6 +39,7 @@ class DesktopFixture(unittest.TestCase):
         resources.enter_context(patch.object(App, "local_list_folder", return_value=self.folder / "local"))
         resources.enter_context(patch.dict(
             App.__init__.__globals__, app_window_title=lambda _: "Test",
+            get_system_idle_seconds=lambda: 0,
             activate_modal_dialog=lambda dialog, *a, **kw: dialog.withdraw(),
         ))
         for kind in ("showerror", "showwarning", "showinfo"):
@@ -58,6 +60,84 @@ class SQLiteDesktopTest(DesktopFixture):
     def setUp(self):
         super().setUp()
         self.database = self.folder / "library.sqlite3"
+
+    def test_existing_local_list_ignores_pilot_settings_and_preserves_close_decision(self):
+        app = self.app
+        todo = self.folder / "work.txt"
+        todo.write_text("Task +work tid:work spent:00:10:00\n")
+        app.open_file(str(todo))
+        app.open_sqlite(self.database, action="convert")
+        app.store.update_item("work", due_date="2028-02-29")
+        app.store.save()
+        now = datetime.now().astimezone()
+        app.store.sessions.start("work", now - timedelta(seconds=174))
+        app.store.sessions.pause(now)
+        saved = app.config_store.path
+        settings = json.loads(saved.read_text())
+        settings.update(pending_private={}, legacy_fingerprints={})
+        saved.write_text(json.dumps(settings))
+        todo.write_text("Old copy tid:work spent:01:00:00\n")
+        with patch.dict("os.environ", TODOTIMER_SERVICE_URL="https://example.invalid",
+                        TODOTIMER_FIREBASE_API_KEY="unused", TODOTIMER_UPGRADE_MODE="pilot"), \
+                patch.object(App, "run_in_background", lambda self, work, done: done(work())), \
+                patch.object(app.root, "wait_window", side_effect=lambda dialog: dialog._finish("stop_at_close")) as wait:
+            app = self.restart()
+            app = self.restart()
+        wait.assert_called_once()
+        self.assertEqual(app.store.path, self.database)
+        self.assertIsNone(app.store.pending)
+        task = app.store.get_by_id("work")
+        self.assertEqual((task.time_spent_seconds, task.due_date), (774, "2028-02-29"))
+        self.assertEqual(task.description, "Task +work")
+        self.assertIn(str(todo), app.legacy_review)
+        self.assertTrue(app.legacy_review_button.grid_info())
+        self.assertIn("Old copy", todo.read_text())
+        self.assertFalse(hasattr(app, "sync_account"))
+
+    def test_lost_local_path_does_not_reopen_old_text_or_forget_the_list(self):
+        app = self.app
+        todo = self.folder / "old.txt"
+        todo.write_text("Old copy tid:old\n")
+        app.open_file(str(todo))
+        app.open_sqlite(self.database, action="new")
+        app.quick_add_var.set("Current task tid:current")
+        app.quick_add()
+        app.config.sqlite_file = ""
+        app.config_store.save(app.config)
+
+        app = self.restart()
+        self.assertIsNone(app.store.path)
+        self.assertIn("Open local list", app.status_var.get())
+        app.save_current_config()
+        self.assertEqual(app.config_store.load().last_file, str(todo))
+        with patch("tkinter.filedialog.askopenfilename", return_value=str(self.database)):
+            app.file_menu.invoke("Open local list...")
+        self.assertTrue(app.tree.exists("current"))
+        self.assertEqual(app.config_store.load().sqlite_file, str(self.database))
+        self.assertEqual(todo.read_text(), "Old copy tid:old\n")
+
+    def test_restore_checks_the_remembered_identity_and_keeps_both_sources(self):
+        app = self.app
+        app.open_sqlite(self.database, action="new")
+        app.quick_add_var.set("Recovered tid:work")
+        app.quick_add()
+        backup = copy_database(self.database, self.folder / "backup.sqlite3")
+        other = self.folder / "other.sqlite3"
+        open_library(other, create=True)
+        app.quick_add_var.set("Newer tid:later")
+        app.quick_add()
+        before = [path.read_bytes() for path in (backup, self.database)]
+        with patch("tkinter.filedialog.askopenfilename", side_effect=[str(other), str(backup)]), \
+                patch("tkinter.messagebox.askyesno", return_value=True), \
+                patch("tkinter.messagebox.showerror") as error:
+            app.file_menu.invoke("Restore a backup...")
+            self.assertIn("different library", error.call_args.args[1])
+            self.assertEqual(app.store.path, self.database)
+            app.file_menu.invoke("Restore a backup...")
+        self.assertEqual(before, [path.read_bytes() for path in (backup, self.database)])
+        self.assertNotIn(app.store.path, (backup, self.database))
+        self.assertTrue(app.tree.exists("work"))
+        self.assertFalse(app.tree.exists("later"))
 
     def test_edit_due_date_validates_saves_and_clears_it(self):
         app = self.app

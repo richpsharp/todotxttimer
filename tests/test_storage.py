@@ -134,6 +134,13 @@ class ConfigTest(unittest.TestCase):
         with patch.dict("os.environ", APPDATA=directory.name):
             self.store = ConfigStore()
 
+    def test_unfinished_enrollment_does_not_reopen_legacy_text_or_reset_settings(self):
+        original = '{"last_file":"old.txt","pending_private":{"attempt":"unfinished"}}'
+        self.store.path.write_text(original, encoding="utf-8")
+        with self.assertRaisesRegex(TodoFormatError, "unfinished sync setup"):
+            self.store.load()
+        self.assertEqual(self.store.path.read_text(encoding="utf-8"), original)
+
     def test_preserve_valid_settings_when_other_values_are_invalid(self) -> None:
         self.store.path.write_text(
             '{"archive_file":null,"show_completed":"false","project_filter":"+test",'

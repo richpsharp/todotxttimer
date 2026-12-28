@@ -524,6 +524,11 @@ class ConfigStore:
             data = json.loads(self.path.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 raise ValueError("Config file must contain a JSON object.")
+            if data.get("pending_private"):
+                raise TodoFormatError(
+                    "This profile has an unfinished sync setup. Reopen it with the "
+                    "multiuser version before switching. Your files have not been changed."
+                )
             defaults = AppConfig()
             filtered = {
                 setting.name: data[setting.name]
@@ -551,6 +556,9 @@ class ConfigStore:
                     pass
                 del config.worked_today_active_started_at[key]
             return config
+        except TodoFormatError:
+            # An interrupted enrollment is not corrupt settings. Never replace its journal.
+            raise
         except (OSError, ValueError) as exc:
             self._needs_backup = True
             self.load_message = f"Could not load config: {exc}"
