@@ -266,6 +266,7 @@ def _verify_sources(journal: Path, manifest: dict) -> None:
 def stage_upgrade(
     todo_path: Path, database_path: Path, *, as_of: datetime,
     archive_path: Path | None = None, config: AppConfig | None = None,
+    confirmed_files: dict[Path, str] | None = None,
 ) -> Path:
     """Create or resume a verified local import without switching storage.
 
@@ -276,6 +277,8 @@ def stage_upgrade(
         archive_path: Optional archive. A configured missing file is an error.
         config: Matching settings snapshot. Only daily timer maps, their date
             and last_closed_at are retained; no API keys or other preferences.
+        confirmed_files: Each original path mapped to its SHA-256 hex digest
+            when the desktop displayed the upgrade prompt.
 
     Returns:
         Path of the verified staged database. Do not use it as a live library.
@@ -306,13 +309,18 @@ def stage_upgrade(
         if path is not None:
             check_import_source(path)
             contents[name] = path.read_bytes()
+    fingerprints = {name: hashlib.sha256(data).hexdigest() for name, data in contents.items()}
+    if confirmed_files is not None and any(
+        fingerprints[name] != confirmed_files[paths[name]] for name in contents
+    ):
+        raise TodoFormatError("A source file changed during confirmation.")
     request = {
         "destination": str(database_path.absolute()),
         "as_of": as_of.isoformat(),
         "zone": str(as_of.tzinfo),
         "settings": settings,
         "sources": {
-            name: {"path": str(path.absolute()), "sha256": hashlib.sha256(contents[name]).hexdigest()}
+            name: {"path": str(path.absolute()), "sha256": fingerprints[name]}
             if path is not None else None for name, path in paths.items()
         },
     }

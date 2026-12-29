@@ -234,7 +234,6 @@ class AppConfig:
     sqlite_file: str = ""
     sqlite_library_id: str = ""
     pending_migration: str = ""
-    keep_text_files: list[str] = field(default_factory=list)
     update_repository: str = "origin"
     update_branch: str = "main"
     check_updates_on_startup: bool = True
@@ -253,6 +252,13 @@ class AppConfig:
     worked_today_date: str = ""
     worked_today_seconds: dict[str, int] = field(default_factory=dict)
     worked_today_active_started_at: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def text_list_to_upgrade(self) -> Path | None:
+        """Return the original list only if no local database has been selected."""
+        if self.sqlite_file or self.sqlite_library_id or self.pending_migration or not self.last_file:
+            return None
+        return Path(self.last_file).absolute()
 
 
 @dataclass(frozen=True, slots=True)

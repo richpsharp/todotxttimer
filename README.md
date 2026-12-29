@@ -1,6 +1,6 @@
 # TodoTimerTXT
 
-TodoTimerTXT is a keyboard-driven desktop task list and timer. You can keep using plain UTF-8 text or let the app manage your list on one computer. The project was inspired by Gina Trapani’s todo.txt and [todotxt.net](https://github.com/benrhughes/todotxt.net).
+TodoTimerTXT is a keyboard-driven desktop task list and timer. It stores tasks, archive and timer history in a local SQLite database. The project was inspired by Gina Trapani’s todo.txt and [todotxt.net](https://github.com/benrhughes/todotxt.net).
 
 ![The Windows task list with Meeting selected while the Proposal timer runs](docs/task-list.png)
 
@@ -16,17 +16,16 @@ On Windows, `pythonw todo_timer.pyw` runs without a console. Keep all `todo_*.py
 
 ## Upgrade your task list
 
-When TodoTimerTXT starts with a saved text list, it offers to upgrade that
-list and its configured archive. Nothing is upgraded until you choose.
+When TodoTimerTXT finds your existing text list, it tells you it will upgrade
+your database from text to SQLite. Select **OK**. The app backs up your
+list and configured archive, verifies the imported tasks and time, and
+shows the full path to your first SQLite backup. You don't have to pick a
+database file or install anything.
 
-- **Keep using text files** if you share this list through Dropbox, use
-  another computer or edit it outside the app. TodoTimerTXT remembers
-  your choice for this list. You can choose **File → Upgrade this list**
-  later. Closing the prompt defers the question until the next launch.
-- **Upgrade now** if you work on one computer. TodoTimerTXT picks the
-  location, backs up your files, and checks your tasks, archive and time
-  before switching. The original files stay unchanged. A small marker
-  next to the task list tells updated apps not to edit the old list.
+The original files stay unchanged. A marker beside the task list tells
+updated apps not to import it twice. **Cancel** leaves the list unopened.
+Use **File → Reload** to retry. Before upgrading a shared list, make sure
+you have the latest files and stop editing them on other computers.
 
 After upgrading, the status bar shows **Local list**. Tasks, archive and
 time are saved together on this computer, even offline. The app reopens
@@ -55,12 +54,13 @@ replacing the backup or the current database.
 **File → New local list** starts an empty list without changing the current
 one. New and separately restored lists have no original folder, so use
 manual backups for them. Keep active local lists outside synced folders.
-To work on a different text list, stop the timer and open an unmarked text file.
+To import another text list into a separate database, stop the timer and
+select **File → Import todo.txt**. This does not reuse your previous archive.
 See [desktop recovery](docs/migration.md#desktop-upgrade).
 
 ## Work with tasks
 
-1. Use **File → Open todo.txt** or **Create new todo.txt**. Create expects a new filename.
+1. Use **File → New local list**, **Open local list** (**Ctrl+O**), or **Import todo.txt**.
 2. Press **Ctrl+N** to focus the entry and **Ctrl+Enter** to add a task. Use **Cmd** on macOS. **Add & start** switches the timer to the new task.
 3. Press **Ctrl+F** to focus **Match**. For example, `report +client !draft` matches tasks containing “report” with the `+client` tag, excluding “draft”. Press **Down** to focus the results or **Esc** to clear the filter. If a new task falls outside the filter, use **Show task** to reveal it.
 4. Right-click a row, press **Shift+F10**, or open **Task** to edit, append notes, adjust time, or copy a todo.txt line. **View → Show shortcuts** displays the keyboard reference for this session.
@@ -83,7 +83,7 @@ Project tags are private to each list. `+Work` and `+work` refer to the
 same tag in one list. Using that name in another list does not connect the
 two or share any tasks.
 
-Text lists keep their existing format. A literal `due:2027-03-01` in a
+When importing text, a literal `due:2027-03-01` in a
 description is still ordinary text. Copying or exporting a task as text
 preserves its tag labels but not the private IDs or Due field. Use a local
 list backup to preserve those.
@@ -98,7 +98,9 @@ The running task and current session stay visible below the list, even when **Ma
 
 Use **View → Check-in interval** to schedule a prompt while timing a task. You can keep timing, stop, or reallocate from the prompt. Set the interval to zero to turn prompts off.
 
-Task changes save automatically. The app checks for outside edits before saving and periodically while open. If a save fails or you cancel a conflict prompt, your edit can remain in memory. Use **File → Save** to retry. An external change to only `lastworked` can reload automatically when there are no local edits or running timers. Changes to accumulated or active time require review.
+Task changes save automatically. If another window has saved newer work,
+use **File → Reload** before editing again. **Review old files** flags
+changes to the original text files without importing them into your database.
 
 ## File format
 
@@ -112,28 +114,24 @@ x 2026-04-25 2026-04-23 Send invoice +client tid:invoice-1
 - `tid` is a stable task ID. Existing lines can omit it. The app assigns one to new and edited tasks. Use unique IDs and only one value per metadata field.
 - `spent` is accumulated time before the active session. The app also reads seconds such as `spent:90s`. `active` records the current session’s start. `lastworked` records the last stop or recorded work. Timestamps use local time.
 - Saving normalizes whitespace, metadata order and duration formatting. Blank lines are dropped. Keep a backup if you need the original formatting.
-- **Time worked today** counts tasks in the open list, including hidden rows. Archiving or deleting a task removes its contribution. Daily amounts live in local settings for text lists and in the database for SQLite.
+- **Time worked today** counts tasks in the open list, including hidden rows. Archiving or deleting a task removes its contribution. The database tracks each day's work.
 
 ## Local files and network access
 
-Settings live in `TodoTimerTXT/config.json` under the application data or configuration directory. The app keeps a full copy of each opened list under `TodoTimerTXT/todo_shadows/` to compare changes between launches. These files may contain private task text. An unreadable settings file is backed up before a replacement is written.
+Settings live in `TodoTimerTXT/config.json` under the application data or configuration directory.
+An unreadable settings file is backed up before a replacement is written. Earlier
+versions may have stored private task text under `TodoTimerTXT/todo_shadows/`.
+The upgrade checks this copy for changes without overwriting it.
 
 ## Protected lists
 
-If a file named `work.txt.migrated.json` appears next to `work.txt`, the
-app stops using that list for edits. The same rule applies to any list
-name. A marker on the archive blocks archiving, not work on an unmarked
-list. Even an empty or damaged marker triggers protection.
+If `work.txt.migrated.json` exists beside `work.txt`, the app will not
+import that list again, even if the marker is empty or damaged. An archive
+marker also blocks an upgrade. Open the existing local list on the computer
+where the upgrade took place or restore its verified backup.
 
-If you were timing a task, the timer stops in this window only. Save a
-**new recovery copy** to keep the elapsed time and any pending edits. You
-can also use **File → Save** later while the list is still open. This
-copy does not become your active list. Use **File → Open todo.txt** to
-work on a different list.
-
-Only a confirmed desktop conversion creates a migration marker. An older
-app or a computer that has not received the marker can still write to
-the original file. See [migration and recovery](docs/migration.md).
+Older versions or computers that haven't received the marker can still
+write to the original files. See [migration and recovery](docs/migration.md).
 
 ## Updates
 

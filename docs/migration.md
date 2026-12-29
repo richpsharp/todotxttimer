@@ -18,30 +18,36 @@
 
 ## Desktop upgrade
 
-The [guided upgrade](../README.md#upgrade-your-task-list) is for one
-computer. For testing, select disposable copies of **both** the task list
-and archive. Keep live multi-computer lists in text mode. No account or
-internet connection is needed to manage tasks.
+The [desktop upgrade](../README.md#upgrade-your-task-list) is for one
+computer. Before upgrading, stop working on other computers and check
+that the original task list and archive are up to date. No account or
+internet connection is needed.
 
-On startup, a loaded, unmarked text list gets an upgrade prompt.
-**Keep using text files** records its absolute path in `keep_text_files`.
-Closing the prompt does not record a decision. **File > Upgrade this list**
-offers the same prompt even after declining. **Upgrade now** creates a
+On startup, TodoTimerTXT checks for a saved text list with no active local
+database. It explains the switch to SQLite and where backups will go.
+If the list differs from the last saved text snapshot, the same prompt
+flags the change. **Cancel** leaves the list unopened, including any
+pending timer. **File > Reload** retries. The app does not offer a plain
+text editing mode. **OK** upgrades the list and configured archive to a
 unique timestamped destination under `TodoTimerTXT/lists` in the user's
 local data folder: `%LOCALAPPDATA%` on Windows, `~/Library/Application Support`
 on macOS, or `$XDG_DATA_HOME` (default `~/.local/share`) on Linux.
 
-1. After confirmation, the app checks and snapshots the source files. If
-   staging or verification fails, the text list stays active. Only after
-   verification does the app save the attempt ID in `pending_migration`
-   and the target in `sqlite_file` before promotion. No text path is repurposed.
+1. The app checks that neither source changed during confirmation. It
+   snapshots both files and validates the import. If this fails, it leaves
+   the original files and any open database alone. Only after verification
+   does it save the attempt ID in `pending_migration` and the target in
+   `sqlite_file` before promotion. No text path is repurposed.
 2. It promotes the verified stage, backs up the version 2 database, then
    prepares the desktop schema. It publishes a local-only companion marker
    with the library ID, import time and source fingerprints. It does not
    include local paths, credentials or task descriptions.
-3. It records `sqlite_library_id` and clears the pending attempt. A timer
-   imported without a known close time can continue or stop at import.
-   Routine restarts offer the saved close or idle decision once.
+3. It records `sqlite_library_id`, clears the pending attempt and displays
+   the full path of the verified SQLite backup beside the task file. If
+   that backup fails, it identifies the local folder containing the text
+   snapshots and offers instructions for a manual backup. A timer imported
+   without a known close time can continue or stop at import. Routine
+   restarts offer the saved close or idle decision once.
 4. If interrupted after confirmation was recorded, restart or choose
    **File > Reload** to finish the same attempt. A changed source or marker
    blocks completion. Keep both versions for review. The app also stops
@@ -96,25 +102,22 @@ present. The app never reads a destination path from the marker.
   to a new local filename before opening it. Standalone and restored copies
   without an upgrade journal do not inherit a backup destination.
 
-## Text protection (step 2)
+## Text protection
 
-In text mode the app checks for the companion marker
-before opening a list, during the regular 60-second external-change check,
-before changing timers and before writing. It checks both files when
-archiving. The marker's presence is enough: no contents are interpreted.
-If the filesystem cannot confirm the marker is absent, the app also stops.
-Protection lasts until an unmarked list is explicitly opened. The standalone
-SQLite importer uses the same guard when loading source files.
+The desktop and standalone import tools refuse a source with an adjacent
+migration marker. A new import never loads text as an editable list or
+replaces a previous library. **File > Import todo.txt** creates a separate
+local database for the selected file. A different task list never inherits
+the previous list's archive or daily timer data.
 
 To test on a **disposable list**:
 
-1. Open `trial.txt`, start a timer, and note the saved file contents.
-2. Create an empty `trial.txt.migrated.json` beside it. Try stopping the
-   timer or wait for the next external-change check.
-3. Save a recovery copy under a new name. Verify it has the stopped time
-   and the original is unchanged. Reopen the app with the marker still
-   present: it should warn without restoring the old timer.
-4. Open another unmarked test list and verify normal saves still work.
+1. Create a copy named `trial.txt` and select **File > Import todo.txt**.
+2. Cancel and verify no database, marker or backup was created.
+3. Import it again and select **OK**. Verify that the backup path shown
+   exists and the original task file hasn't changed.
+4. Restart and check that the local list opens without another prompt.
+   Importing the same text file again should be blocked by its marker.
 
 The checks cannot lock out another computer or make two file replacements
 atomic. A delayed marker or one arriving after the final check can still

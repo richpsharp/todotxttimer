@@ -192,12 +192,15 @@ class SQLiteStore(TodoStore):
         self.backup_error = ""
         self.reload()
 
-    def back_up_changes(self, now: datetime, *, final: bool = False) -> None:
+    def back_up_changes(self, now: datetime, *, final: bool = False) -> Path | None:
         """Save a verified snapshot beside the original text list after a change.
 
         Args:
             now: Local wall time for the daily schedule and timestamped filename.
             final: Flush same-day edits before closing or leaving this list.
+
+        Returns:
+            The verified snapshot path, or None when no backup was due.
 
         Raises:
             OSError, ValueError, sqlite3.Error: The original location, library
@@ -243,6 +246,7 @@ class SQLiteStore(TodoStore):
         self.backed_up_revision = revision
         self.next_backup_check = midnight
         self.backup_error = ""
+        return destination
 
     @property
     def has_unsaved_changes(self) -> bool:

@@ -146,7 +146,7 @@ class AppTest(unittest.TestCase):
                 with self.subTest(target=target), \
                         patch("tkinter.filedialog.asksaveasfilename", return_value=str(target)), \
                         patch("tkinter.messagebox.showerror") as error:
-                    self.app.create_new_file()
+                    self.app.ask_save_text_file("Create archive", "archive.txt")
                     error.assert_called_once()
                     self.assertFalse(target.exists())
 
@@ -217,12 +217,10 @@ class AppTest(unittest.TestCase):
         self.app.config.last_closed_at = format_timestamp(now - timedelta(minutes=5))
         self.app.set_worked_today_total(item, 600, now - timedelta(minutes=5))
         self.app.config.worked_today_active_started_at.clear()
-        self.app.recover_left_running_timer = Mock()
-        self.app._tick = Mock()
         clock = Mock(wraps=datetime)
         clock.now.return_value = now
         with patch.dict(App.restore_daily_timers.__globals__, datetime=clock):
-            self.app.finish_startup_after_window_is_visible(False)
+            self.app.restore_daily_timers()
         self.assertEqual(self.app.current_worked_today_seconds(item, now), 900)
 
     def test_priority_changes_do_not_disappear_after_reload(self) -> None:
