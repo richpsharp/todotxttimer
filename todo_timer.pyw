@@ -3018,10 +3018,21 @@ class TodoTimerApp:
             lambda: exchange(store.path, store.sessions.library_id, store.backup_journal), finished,
         )
 
-    def review_descriptions(self) -> None:
-        """Show all competing task descriptions together for one explicit resolution."""
+    def review_descriptions(self, tid: str | None = None) -> bool:
+        """Require an explicit choice before editing text with competing versions.
+
+        Args:
+            tid: Text task ID to review, or None for the status bar's full list.
+
+        Returns:
+            Whether the requested edit can proceed without losing a version.
+        """
         store = self.store
+        if not isinstance(store, SQLiteStore) or (tid is not None and tid not in store.conflicts):
+            return True
         for task, versions in list(store.conflicts.items()):
+            if tid is not None and task != tid:
+                continue
             dialog = tk.Toplevel(self.root)
             dialog.title("Review task descriptions")
             dialog.transient(self.root)
@@ -3049,8 +3060,9 @@ class TodoTimerApp:
             except (ValueError, sqlite3.Error) as exc:
                 messagebox.showerror(APP_TITLE, str(exc), parent=self.root)
                 break
-            self.refresh_tree()
+            self.refresh_tree(select_item_id=tid)
         self.update_connection_status()
+        return self.store is store and (tid not in store.conflicts if tid is not None else not store.conflicts)
 
     def check_for_external_todo_changes_if_due(self) -> None:
         """Check active text edits or warn about edits to retired files without importing them."""
@@ -4379,7 +4391,7 @@ class TodoTimerApp:
 
     def edit_selected(self) -> None:
         item = self.selected_item()
-        if item is None or self.legacy_file_blocked():
+        if item is None or self.legacy_file_blocked() or not self.review_descriptions(item.id):
             return
         dialog = TaskDialog(self.root, "Edit task", item=item, local_list=isinstance(self.store, SQLiteStore))
         self.root.wait_window(dialog)
@@ -4409,7 +4421,7 @@ class TodoTimerApp:
 
     def append_note_selected(self) -> None:
         item = self.selected_item()
-        if item is None or self.legacy_file_blocked():
+        if item is None or self.legacy_file_blocked() or not self.review_descriptions(item.id):
             return
         dialog = QuickNoteDialog(self.root, item)
         self.root.wait_window(dialog)

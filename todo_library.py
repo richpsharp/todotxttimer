@@ -355,22 +355,28 @@ class SQLiteStore(TodoStore):
             self.reload()
         return waiting
 
-    def resolve_description(self, task: str, text: str) -> None:
+    def resolve_description(self, tid: str, text: str) -> None:
         """Publish one combined description, superseding all reviewed versions.
 
         Args:
-            task: Internal UUID of a conflicting active or archived task.
+            tid: Text ID of a conflicting active or archived task.
             text: User-reviewed task text with optional +tags.
         """
         item = TodoItem(description=text)
-        if not item.description or task not in self.conflicts:
+        if not item.description or tid not in self.conflicts:
             raise TodoFormatError("Choose a current conflict and a nonempty description.")
-        with self.sessions.transaction(write=True, resolve=task) as db:
-            db.execute("UPDATE tasks SET description=? WHERE id=?", (item.description, task))
-            db.execute("DELETE FROM task_tags WHERE task_id=?", (task,))
-            for label in set(item.projects):
-                _link_private_tag(db, task, label)
+        with self.sessions.transaction(write=True, resolve=tid) as db:
+            db.execute("UPDATE tasks SET description=? WHERE tid=?", (item.description, tid))
+            self._replace_tags(db, tid, item)
         self.reload()
+
+    @staticmethod
+    def _replace_tags(db: sqlite3.Connection, tid: str, item: TodoItem) -> None:
+        """Rebuild a task's project links in the transaction changing its description."""
+        task_id, = db.execute("SELECT id FROM tasks WHERE tid=?", (tid,)).fetchone()
+        db.execute("DELETE FROM task_tags WHERE task_id=?", (task_id,))
+        for label in dict.fromkeys(item.projects):
+            _link_private_tag(db, task_id, label)
 
     def worked_today(self, item: TodoItem, now: datetime) -> int:
         """Add elapsed clock seconds only after the last totals snapshot."""
@@ -416,6 +422,8 @@ class SQLiteStore(TodoStore):
             for tid, item in items.items():
                 if self._saved.get(tid) == item:
                     continue
+                if tid in self.conflicts and item.description != self._saved[tid].description:
+                    raise TodoFormatError("Review descriptions before changing this task's text.")
                 if tid == restore_tid:
                     restored = db.execute("UPDATE tasks SET deleted=0 WHERE tid=? AND deleted", (tid,))
                     if not restored.rowcount:
@@ -442,10 +450,7 @@ class SQLiteStore(TodoStore):
                      item.creation_date, item.completion_date, item.due_date, tid),
                 )
                 if tid not in self._saved or item.description != self._saved[tid].description:
-                    task_id = db.execute("SELECT id FROM tasks WHERE tid=?", (tid,)).fetchone()[0]
-                    db.execute("DELETE FROM task_tags WHERE task_id=?", (task_id,))
-                    for label in dict.fromkeys(item.projects):
-                        _link_private_tag(db, task_id, label)
+                    self._replace_tags(db, tid, item)
             if start_tid:
                 self.sessions.start(start_tid, at, transfer_seconds=transfer_seconds)
 

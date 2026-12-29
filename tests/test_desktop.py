@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 from todo_core import TodoStore, format_timestamp
 from todo_library import SQLiteStore, open_library
 from todo_report import report_tasks_in_range
-from todo_sync import exchange
+from todo_sync import exchange, find_backup, join_list
 from todo_upgrade import copy_database
 
 App = run_path(str(Path(__file__).resolve().parents[1] / "todo_timer.pyw"))["TodoTimerApp"]
@@ -142,6 +142,51 @@ class SQLiteDesktopTest(DesktopFixture):
             app.file_menu.invoke("Reload")
         self.assertTrue(app.tree.exists("t"))
         self.confirm_upgrade.assert_called_once()
+
+    def test_note_and_edit_require_review_of_only_the_selected_description(self):
+        todo = self.folder / "todo.txt"
+        todo.write_text("First tid:a\nSecond tid:b\n")
+        self.app.upgrade_text_list(todo)
+        app = self.app
+        other_path = self.folder / "laptop" / "local.sqlite3"
+        join_list(todo, find_backup(todo), other_path, "")
+        other = open_library(other_path)
+        for store, text in ((app.store, "Desktop"), (other, "Laptop")):
+            for tid in ("a", "b"):
+                store.update_item(tid, description=f"{text} {tid}")
+            store.save()
+        exchange(other.path, other.sessions.library_id, other.backup_journal)
+        with patch.object(app, "run_in_background", lambda work, done: done(work())):
+            app.sync_folder()
+        app.tree.selection_set("b")
+        note = Mock(result="Call back", created_at=datetime.now())
+
+        def review(dialog):
+            if dialog is note:
+                return
+            self.assertEqual(dialog.title(), "Review task descriptions")
+            editor = next(widget for widget in dialog.winfo_children() if isinstance(widget, tk.Text))
+            self.assertCountEqual(editor.get("1.0", "end").strip().split("\n\n"),
+                                  ["Desktop b", "Laptop b"])
+            editor.delete("1.0", "end")
+            editor.insert("1.0", "Combined")
+            buttons = dialog.winfo_children()[-1].winfo_children()
+            next(button for button in buttons if button.cget("text") == "Save description").invoke()
+
+        with patch.dict(App.edit_selected.__globals__, TaskDialog=Mock(side_effect=AssertionError),
+                        QuickNoteDialog=Mock(return_value=note)) as dialogs:
+            with patch.object(app.root, "wait_window", side_effect=lambda dialog: dialog.destroy()):
+                app.edit_selected()
+                app.append_note_selected()
+            dialogs["QuickNoteDialog"].assert_not_called()
+            self.assertEqual(len(app.store.conflicts), 2)
+            with patch.object(app.root, "wait_window", side_effect=review):
+                app.append_note_selected()
+        exchange(app.store.path, app.store.sessions.library_id, app.store.backup_journal)
+        other.receive_changes(exchange(other.path, other.sessions.library_id, other.backup_journal))
+        for store in (app.store, other):
+            self.assertEqual(len(store.conflicts), 1)
+            self.assertRegex(store.get_by_id("b").description, r"^Combined note created at .*: Call back$")
 
     def test_existing_local_list_ignores_pilot_settings_and_preserves_close_decision(self):
         app = self.app

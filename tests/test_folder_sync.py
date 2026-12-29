@@ -131,6 +131,31 @@ class FolderSyncTest(unittest.TestCase):
         self.assertFalse(self.a.conflicts)
         self.assertEqual(self.a.get_by_id("a").description, "Combined +team")
 
+    def test_unreviewed_description_cannot_be_replaced_by_a_note_or_edit(self):
+        for store, text in ((self.a, "Desktop draft"), (self.b, "Laptop draft")):
+            store.update_item("a", description=text)
+            store.save()
+        self.send(self.a, self.b)
+        self.send(self.b, self.a)
+        versions = self.a.conflicts.copy()
+        self.assertTrue(versions)
+        current = self.a.get_by_id("a").description
+        for text in (current + " note created at [2026-03-01 13:45:00]: Call", "Overwrite"):
+            self.a.update_item("a", description=text)
+            with self.assertRaisesRegex(TodoFormatError, "Review"):
+                self.a.save()
+            self.assertEqual(self.a.get_by_id("a").description, current)
+            self.assertFalse(self.send(self.a, self.b))
+        self.a.update_item("a", priority="AA")
+        self.a.save()
+        self.a.update_item("b", description="Other task note")
+        self.a.save()
+        self.send(self.a, self.b)
+        for store in (self.a, self.b):
+            self.assertEqual(open_library(store.path).conflicts, versions)
+            self.assertEqual(store.get_by_id("a").priority, "AA")
+            self.assertEqual(store.get_by_id("b").description, "Other task note")
+
     def test_deletion_wins_and_archive_preserves_time(self):
         self.a.delete_item("b")
         self.a.toggle_complete("a")

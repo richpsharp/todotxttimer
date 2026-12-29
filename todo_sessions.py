@@ -318,7 +318,7 @@ class SessionStore:
         Args:
             write: Lock before reading the session and reject stale desktop views.
             receiving: Apply existing folder operations without echoing them.
-            resolve: Task UUID to publish a confirmed description for.
+            resolve: Text task ID to publish a confirmed description for.
 
         Yields:
             The current thread's connection for this store. Nested operations

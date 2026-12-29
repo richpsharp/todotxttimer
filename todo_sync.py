@@ -67,7 +67,7 @@ def record_edits(db: sqlite3.Connection, *, resolve: str = "") -> Iterator[None]
     Args:
         db: Writable desktop connection. Temporary triggers only live on this
             connection and do not run during replay or travel in a backup.
-        resolve: Task UUID when confirming a description, even if unchanged.
+        resolve: Text task ID when confirming a description, even if unchanged.
     """
     db.execute("CREATE TEMP TABLE touched (kind TEXT, id TEXT, PRIMARY KEY(kind,id))")
     for kind, table, event in (
@@ -85,7 +85,8 @@ def record_edits(db: sqlite3.Connection, *, resolve: str = "") -> Iterator[None]
     yield
     touched = defaultdict(set)
     if resolve:
-        touched[resolve].add("description")
+        task_id, = db.execute("SELECT id FROM tasks WHERE tid=?", (resolve,)).fetchone()
+        touched[task_id].add("description")
     rows = {table: [] for table in WORK}
     for kind, key in db.execute("SELECT kind,id FROM touched"):
         if kind in WORK:
@@ -114,13 +115,13 @@ def record_edits(db: sqlite3.Connection, *, resolve: str = "") -> Iterator[None]
 
 
 def description_conflicts(db: sqlite3.Connection) -> dict[str, list[str]]:
-    """Return concurrent descriptions keyed by task UUID, newest first."""
+    """Return concurrent descriptions keyed by text task ID, newest first."""
     conflicts = defaultdict(list)
-    for task, value in db.execute("""
-        SELECT task, value FROM folder_fields JOIN tasks ON task=tasks.id
+    for tid, value in db.execute("""
+        SELECT tid, value FROM folder_fields JOIN tasks ON task=tasks.id
         WHERE field='description' AND NOT deleted GROUP BY task,value
         ORDER BY MAX(stamp) DESC, value"""):
-        conflicts[task].append(json.loads(value))
+        conflicts[tid].append(json.loads(value))
     return {key: values for key, values in conflicts.items() if len(values) > 1}
 
 
