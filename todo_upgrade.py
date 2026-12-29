@@ -212,6 +212,7 @@ def _verify_import(
             if row[2:] != expected or not tid or (item.task_id and tid != item.task_id):
                 raise TodoFormatError(f"Task mismatch: {path} line {item.line_index + 1}.")
             daily = attributed.pop(task_id, 0)
+            active_today = 0
             legacy_key = item.legacy_time_key
             key = f"tid:{tid}"
             if item.timer_started_at:
@@ -228,11 +229,15 @@ def _verify_import(
                 segment = close or parse_timestamp(starts.get(key, starts.get(legacy_key)))
                 if segment and config.worked_today_date == day:
                     end = int(segment.replace(tzinfo=as_of.tzinfo).timestamp())
-                    daily += max(0, end - max(start, int(midnight.timestamp())))
+                    active_today = max(0, end - max(start, int(midnight.timestamp())))
             if not archived and config.worked_today_date == day:
                 saved = config.worked_today_seconds
                 expected_daily = saved.get(key, saved.get(legacy_key))
-                if expected_daily is not None and daily != expected_daily:
+                if expected_daily is None:
+                    expected_daily = active_today
+                if item.last_worked_at and item.last_worked_at.date() == as_of.date():
+                    expected_daily = min(expected_daily, item.time_spent_seconds + active_today)
+                if daily + active_today != expected_daily:
                     raise TodoFormatError(f"Daily seconds mismatch for {key}.")
     if running:
         raise TodoFormatError("Unexpected pending timer recovery.")

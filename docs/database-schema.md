@@ -34,7 +34,12 @@ ambiguous or nonexistent times and reject the import for review.
   without adding time. Ignore caches for other days and unrelated tasks.
   Match each settings map by `tid:` first, then by unique legacy key.
   Subtract any prefix of `active:` already counted in the saved day total
-  at close or at the saved segment start. Reject inconsistent amounts.
+  at close or at the saved segment start. The old app rounded a timer's
+  start differently for Today and Total, so each stop could overstate
+  Today by one second. For a task last stopped on the import day, cap
+  the remaining daily attribution at the recorded opening balance.
+  This never increases recorded time. The upgrade journal preserves the
+  original cache. Reject negative or otherwise inconsistent amounts.
 - `SessionStore.totals(now)` returns a mapping from text IDs to lifetime
   and local-day seconds. Use the current instant, not a historical date.
   The day starts at local midnight; interval length uses UTC seconds.

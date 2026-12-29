@@ -256,6 +256,10 @@ def import_time_state(db: sqlite3.Connection, as_of: datetime, config: AppConfig
                 db.execute("UPDATE tasks SET active_since=NULL WHERE id=?", (task["id"],))
             elif start_key in starts:
                 raise TodoFormatError(f"Saved active segment for a stopped task: {key}.")
+            # The text app truncated each saved start to a whole second for
+            # Today, but not for spent:. Each stop can add a second of drift.
+            if task["last_worked_at"] and task["last_worked_at"].startswith(day):
+                seconds = min(seconds, task["opening_seconds"])
             if not 0 <= seconds <= task["opening_seconds"]:
                 raise TodoFormatError(f"Daily seconds disagree with recorded work for {key}.")
             if seconds:

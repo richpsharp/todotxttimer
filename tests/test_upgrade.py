@@ -185,6 +185,34 @@ class UpgradeTest(unittest.TestCase):
         self.assertFalse(self.database.exists())
         self.assertTrue(self.stage().exists())
 
+    def test_same_day_rounding_never_creates_time_or_replays_the_active_prefix(self):
+        self.todo.write_text(
+            "Stopped tid:d spent:300s lastworked:2026-05-02-08-10-00\n"
+            "Resumed tid:a spent:60s lastworked:2026-05-02-08-30-00 active:2026-05-02-09-00-00\n"
+            "Short tid:c lastworked:2026-05-02-08-40-00\n",
+            encoding="utf-8",
+        )
+        self.config.worked_today_seconds = {"tid:a": 1862, "tid:d": 301, "tid:c": 1}
+        self.stage()
+        promote_upgrade(self.database)
+        store = SessionStore(self.database)
+        recovery = store.pending_recovery()
+        store.resolve(recovery.id, "stop_at_close", self.now)
+        expected = {"a": TaskTime(1860, 1860), "d": TaskTime(300, 300), "c": TaskTime(0, 0)}
+        totals = SessionStore(self.database).totals(self.now)
+        for tid, balance in expected.items():
+            self.assertEqual(totals[tid], balance)
+        manifest = json.loads((self.journal / "manifest.json").read_bytes())
+        self.assertEqual(manifest["settings"]["worked_today_seconds"], self.config.worked_today_seconds)
+
+    def test_daily_excess_without_a_stop_today_still_blocks_the_upgrade(self):
+        self.todo.write_text("Earlier tid:a spent:60s lastworked:2026-05-01-10-30-00\n")
+        self.config.worked_today_seconds = {"tid:a": 61}
+        with self.assertRaisesRegex(TodoFormatError, "Daily seconds disagree"):
+            self.stage()
+        self.assertFalse(self.database.exists())
+        self.assertFalse((self.journal / "ready").exists())
+
     def test_never_replace_an_unrelated_target_or_reimport_a_missing_database(self):
         self.stage()
         import_files(self.todo, self.database, as_of=self.now)
