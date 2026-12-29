@@ -42,22 +42,35 @@ on macOS, or `$XDG_DATA_HOME` (default `~/.local/share`) on Linux.
    prepares the desktop schema. It publishes a local-only companion marker
    with the library ID, import time and source fingerprints. It does not
    include local paths, credentials or task descriptions.
-3. It records `sqlite_library_id`, clears the pending attempt and displays
-   the full path of the verified SQLite backup beside the task file. If
-   that backup fails, it identifies the local folder containing the text
-   snapshots and offers instructions for a manual backup. A timer imported
-   without a known close time can continue or stop at import. Routine
-   restarts offer the saved close or idle decision once.
+3. It saves the selected library ID and shows the full path of the verified
+   SQLite backup beside the task file. If the backup fails, it shows the
+   local folder containing the text snapshots and how to make a manual
+   copy. After the message is dismissed, it clears the pending attempt.
+   A timer imported without a known close time can continue or stop at
+   import. Routine restarts offer the saved close or idle decision once.
 4. If interrupted after confirmation was recorded, restart or choose
    **File > Reload** to finish the same attempt. A changed source or marker
    blocks completion. Keep both versions for review. The app also stops
    if it finds an adjacent Dropbox conflicted copy during upgrade.
+   If the first backup was already recorded, the app checks its contents
+   before showing the path again. If the copy is missing or damaged, the
+   app makes a new one. A retry never overwrites an existing backup.
 5. A missing, invalid or replaced library is not recreated. Locate the
    correct database or use **File > Restore a backup** to make a new local
    copy. When the original identity is known, a snapshot of a different
    library is rejected. Newer work is not merged into a restore. The app never
    silently resumes the old text list. If another window has saved newer
    work, reload before editing again.
+
+### Recovering an interrupted upgrade
+
+| What happened | What to do |
+| --- | --- |
+| Not enough disk space, a missing archive or a file changed before verification | Free space, restore the missing file or finish syncing, then choose **File > Reload** for a saved list. For a manual import, use **File > Import todo.txt** again. |
+| The app stopped during the upgrade | Restart. The app resumes a verified attempt without importing the text twice. If it had not verified yet, confirm the upgrade again. |
+| The backup folder is unavailable | Use **File > Back up local list** to make a manual backup elsewhere. The live database is on this computer. |
+| A timer was running | Answer the timer prompt once. **Stop at app close** credits only time through the saved close. A decision already saved will not be applied again. |
+| The old task file has a migration marker | Open the existing local list on the original computer or use **File > Restore a backup**. Do not delete the marker or start a second import. |
 
 The desktop uses the computer's current local offset when importing old
 timestamps. For historical offset changes, use the named-zone Python

@@ -94,6 +94,25 @@ class LibraryTest(unittest.TestCase):
         self.assertEqual([item.id for item in TodoStore().load(todo)], ["a"])
         self.assertEqual([item.id for item in TodoStore().load(archive)], ["done"])
 
+    def test_same_second_schema_retry_preserves_both_verified_snapshots(self):
+        self.create_previous_desktop_list()
+        with patch("todo_library.datetime", wraps=datetime) as clock:
+            clock.now.return_value = self.now.replace(tzinfo=None)
+            with patch("todo_library._link_private_tag", side_effect=sqlite3.IntegrityError), \
+                    self.assertRaises(sqlite3.IntegrityError):
+                open_library(self.path, expected_id="existing")
+            original, = self.folder.glob("*_before_desktop_v4_*.sqlite3")
+            before = original.read_bytes()
+            store = open_library(self.path, expected_id="existing")
+        self.assertEqual(store.sessions.library_id, "existing")
+        self.assertEqual(original.read_bytes(), before)
+        previous = list(self.folder.glob("*_before_desktop_v4_*.sqlite3"))
+        self.assertEqual(len(previous), 2)
+        for snapshot in previous:
+            with closing(sqlite3.connect(snapshot)) as db:
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (3,))
+                self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+
     def test_upgrade_stops_if_another_window_saves_after_backup(self):
         self.create_previous_desktop_list()
 

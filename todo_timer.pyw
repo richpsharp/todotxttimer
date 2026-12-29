@@ -3699,6 +3699,29 @@ class TodoTimerApp:
             )
             if resuming:
                 mark_converted_list(path)
+                # Persist the selected library before announcing success. Keep
+                # the attempt ID until the user has seen the backup location.
+                if not self.config.sqlite_library_id:
+                    selected = replace(self.config, sqlite_library_id=library.sessions.library_id)
+                    self.config_store.save(selected)
+                    self.config = selected
+                try:
+                    backup = library.back_up_changes(datetime.now(), initial=True)
+                except (OSError, ValueError, sqlite3.Error, KeyError, TypeError) as exc:
+                    library.backup_error = str(exc)
+                    messagebox.showwarning(
+                        "Backup needed",
+                        "Your database has been upgraded to SQLite, but the automatic backup "
+                        "failed. Use File > Back up local list to save a copy.\n\n"
+                        f"Original text backups:\n{library.backup_journal}\n\n{exc}",
+                        parent=self.root,
+                    )
+                else:
+                    messagebox.showinfo(
+                        "Upgrade complete",
+                        f"Your database has been upgraded to SQLite.\n\nBackup saved to:\n{backup}",
+                        parent=self.root,
+                    )
             if not same:
                 self.back_up_local_list(final=True)
             if not startup or resuming:
@@ -3719,23 +3742,9 @@ class TodoTimerApp:
                 "Upgrade complete. Your live list is on this computer. Your original files were kept."
                 if resuming else "Local list opened."
             )
-            backup = self.back_up_local_list()
+            if not resuming:
+                self.back_up_local_list()
             self.update_connection_status()
-            if resuming:
-                if backup:
-                    messagebox.showinfo(
-                        "Upgrade complete",
-                        f"Your database has been upgraded to SQLite.\n\nBackup saved to:\n{backup}",
-                        parent=self.root,
-                    )
-                else:
-                    messagebox.showwarning(
-                        "Backup needed",
-                        "Your database has been upgraded to SQLite, but the automatic backup "
-                        "could not be confirmed. Use File > Back up local list to save a copy.\n\n"
-                        f"Original text backups:\n{library.backup_journal}",
-                        parent=self.root,
-                    )
             if not startup:
                 self.recover_sqlite_timer()
         except (OSError, ValueError, sqlite3.Error, KeyError, TypeError) as exc:

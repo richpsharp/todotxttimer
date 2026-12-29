@@ -678,6 +678,81 @@ class SQLiteDesktopTest(DesktopFixture):
         self.assertTrue(todo.with_name("trial.txt.migrated.json").is_file())
         self.assertFalse(app.config_store.load().pending_migration)
 
+    def test_failed_settings_write_never_announces_success_and_can_resume(self):
+        app = self.app
+        todo = self.folder / "trial.txt"
+        todo.write_text("Only once tid:k spent:132s\n")
+        save = app.config_store.save
+
+        def fail_activation(settings):
+            if settings.sqlite_library_id:
+                raise PermissionError("settings locked")
+            save(settings)
+
+        with patch.object(app.config_store, "save", side_effect=fail_activation), \
+                patch("tkinter.messagebox.showerror") as error:
+            app.upgrade_text_list(todo)
+        self.upgrade_notice.assert_not_called()
+        self.assertIn("settings locked", error.call_args.args[1])
+        saved = app.config_store.load()
+        self.assertTrue(saved.pending_migration)
+        self.assertIsNone(app.store.path)
+        with patch("todo_upgrade.import_files", side_effect=AssertionError):
+            app = self.restart()
+            app = self.restart()
+        self.upgrade_notice.assert_called_once()
+        self.confirm_upgrade.assert_called_once()
+        self.assertEqual(str(app.store.path), saved.sqlite_file)
+        self.assertEqual(app.store.get_by_id("k").time_spent_seconds, 132)
+        self.assertFalse(app.config.pending_migration)
+
+    def test_crash_before_first_backup_restarts_without_a_second_import(self):
+        todo = self.folder / "trial.txt"
+        todo.write_text("Keep tid:k spent:132s\n")
+        with patch.object(SQLiteStore, "back_up_changes", side_effect=SystemExit), \
+                self.assertRaises(SystemExit):
+            self.app.upgrade_text_list(todo)
+        saved = self.app.config_store.load()
+        self.assertTrue(saved.pending_migration)
+        self.assertEqual(saved.sqlite_library_id, open_library(Path(saved.sqlite_file)).sessions.library_id)
+        self.assertFalse(list(self.folder.glob("trial_backup_*.sqlite3")))
+        with patch("todo_upgrade.import_files", side_effect=AssertionError):
+            app = self.restart()
+            app = self.restart()
+        self.assertEqual(str(app.store.path), saved.sqlite_file)
+        self.assertFalse(app.config.pending_migration)
+        self.confirm_upgrade.assert_called_once()
+        self.upgrade_notice.assert_called_once()
+        backup, = self.folder.glob("trial_backup_*.sqlite3")
+        self.assertIn(str(backup), self.upgrade_notice.call_args.args[1])
+        self.assertEqual(open_library(backup).get_by_id("k").time_spent_seconds, 132)
+
+    def test_interrupted_notification_reuses_the_verified_backup(self):
+        todo = self.folder / "trial.txt"
+        todo.write_text("Keep tid:k\n")
+        with patch("tkinter.messagebox.showinfo", side_effect=SystemExit), self.assertRaises(SystemExit):
+            self.app.upgrade_text_list(todo)
+        backup, = self.folder.glob("trial_backup_*.sqlite3")
+        with patch("todo_library.copy_database", side_effect=AssertionError):
+            self.restart()
+            self.restart()
+        self.upgrade_notice.assert_called_once()
+        self.assertIn(str(backup), self.upgrade_notice.call_args.args[1])
+        self.confirm_upgrade.assert_called_once()
+
+    def test_interrupted_notification_does_not_report_a_damaged_backup(self):
+        todo = self.folder / "trial.txt"
+        todo.write_text("Keep tid:k\n")
+        with patch("tkinter.messagebox.showinfo", side_effect=SystemExit), self.assertRaises(SystemExit):
+            self.app.upgrade_text_list(todo)
+        backup, = self.folder.glob("trial_backup_*.sqlite3")
+        backup.write_bytes(b"damaged")
+        app = self.restart()
+        replacement, = set(self.folder.glob("trial_backup_*.sqlite3")) - {backup}
+        self.assertEqual(backup.read_bytes(), b"damaged")
+        self.assertIn(str(replacement), self.upgrade_notice.call_args.args[1])
+        self.assertEqual(open_library(replacement).sessions.library_id, app.config.sqlite_library_id)
+
     def test_failed_marker_is_retried_before_work_can_resume(self):
         app = self.app
         todo = self.folder / "trial.txt"

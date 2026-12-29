@@ -19,7 +19,9 @@ from todo_sessions import (
     DESKTOP_VERSION, DESKTOP_VERSIONS, SESSION_SCHEMA, SESSION_VERSION, SessionStore,
 )
 from todo_sqlite import SCHEMA
-from todo_upgrade import _check_sidecars, _publish, _verify_sources, copy_database, verify_database
+from todo_upgrade import (
+    _check_sidecars, _file_digest, _publish, _verify_sources, copy_database, verify_database,
+)
 
 
 def _link_private_tag(db: sqlite3.Connection, task_id: str, label: str) -> None:
@@ -42,6 +44,16 @@ def _link_private_tag(db: sqlite3.Connection, task_id: str, label: str) -> None:
            ON CONFLICT(task_id, tag_id) DO NOTHING""",
         (task_id, key),
     )
+
+
+def _snapshot_path(source: Path, purpose: str, now: datetime) -> Path:
+    """Choose a sibling backup name, preserving earlier copies on a same-second retry."""
+    stamp = now.strftime("%Y_%m_%d_%H_%M_%S")
+    prefix = f"{source.stem}_{purpose}"
+    destination = source.with_name(f"{prefix}_{stamp}.sqlite3")
+    if destination.exists():
+        destination = source.with_name(f"{prefix}_{uuid.uuid4().hex[:8]}_{stamp}.sqlite3")
+    return destination
 
 
 def open_library(path: Path, *, create: bool = False, expected_id: str = "") -> SQLiteStore:
@@ -79,9 +91,8 @@ def open_library(path: Path, *, create: bool = False, expected_id: str = "") -> 
             elif version != SESSION_VERSION or expected_id:
                 raise TodoFormatError("Open a desktop library or a version 2 session database.")
         if version != DESKTOP_VERSION:
-            stamp = datetime.now().strftime("%Y_%m_%d_%H_%M_%S")
             copy_database(
-                path, path.with_name(f"{path.stem}_before_desktop_v{DESKTOP_VERSION}_{stamp}.sqlite3"),
+                path, _snapshot_path(path, f"before_desktop_v{DESKTOP_VERSION}", datetime.now()),
                 expected_library=(identity, revision) if version in DESKTOP_VERSIONS else None,
             )
 
@@ -192,12 +203,16 @@ class SQLiteStore(TodoStore):
         self.backup_error = ""
         self.reload()
 
-    def back_up_changes(self, now: datetime, *, final: bool = False) -> Path | None:
+    def back_up_changes(
+        self, now: datetime, *, final: bool = False, initial: bool = False,
+    ) -> Path | None:
         """Save a verified snapshot beside the original text list after a change.
 
         Args:
             now: Local wall time for the daily schedule and timestamped filename.
             final: Flush same-day edits before closing or leaving this list.
+            initial: Require a verified backup path for the upgrade notice,
+                even when restarting after writing the first backup.
 
         Returns:
             The verified snapshot path, or None when no backup was due.
@@ -208,10 +223,13 @@ class SQLiteStore(TodoStore):
         """
         journal = self.backup_journal
         revision = self.sessions.revision
-        if journal is None or revision == self.backed_up_revision:
-            return
-        if not final and now < self.next_backup_check:
-            return
+        if journal is None:
+            if initial:
+                raise TodoFormatError("The upgrade record is missing.")
+            return None
+        if not initial and (revision == self.backed_up_revision or
+                            (not final and now < self.next_backup_check)):
+            return None
 
         # Retry an unavailable folder without doing filesystem I/O on every tick.
         self.next_backup_check = now + timedelta(minutes=5)
@@ -219,11 +237,12 @@ class SQLiteStore(TodoStore):
         receipt = journal / "backup.json"
         today = now.date().isoformat()
         midnight = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        previous = None
         if receipt.exists():
             previous = json.loads(receipt.read_text(encoding="utf-8"))
             if previous["library_id"] != identity:
                 raise TodoFormatError("The backup record belongs to another list.")
-            if previous["revision"] == revision:
+            if previous["revision"] == revision and not initial:
                 self.backed_up_revision = revision
                 self.next_backup_check = midnight if previous["day"] == today else now
                 self.backup_error = ""
@@ -237,12 +256,18 @@ class SQLiteStore(TodoStore):
         marker = todo.with_name(todo.name + ".migrated.json")
         if json.loads(marker.read_text(encoding="utf-8"))["library_id"] != identity:
             raise TodoFormatError("The original folder's marker belongs to another list.")
-        stamp = now.strftime("%Y_%m_%d_%H_%M_%S")
-        destination = todo.with_name(f"{todo.stem}_backup_{stamp}.sqlite3")
-        if destination.exists():
-            destination = todo.with_name(f"{todo.stem}_backup_{uuid.uuid4().hex[:8]}_{stamp}.sqlite3")
-        copy_database(self.path, destination, expected_library=(identity, revision))
-        _atomic_write(receipt, json.dumps({"library_id": identity, "revision": revision, "day": today}))
+        destination = None
+        if initial and previous and previous["revision"] == revision and "snapshot" in previous:
+            candidate = todo.with_name(previous["snapshot"])
+            if candidate.is_file() and _file_digest(candidate) == previous["sha256"]:
+                destination = candidate
+        if destination is None:
+            destination = _snapshot_path(todo, "backup", now)
+            copy_database(self.path, destination, expected_library=(identity, revision))
+            record = {"library_id": identity, "revision": revision, "day": today}
+            if initial:
+                record.update(snapshot=destination.name, sha256=_file_digest(destination))
+            _atomic_write(receipt, json.dumps(record))
         self.backed_up_revision = revision
         self.next_backup_check = midnight
         self.backup_error = ""
