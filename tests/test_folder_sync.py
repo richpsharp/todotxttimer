@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from todo_core import TodoFormatError
 from todo_library import mark_converted_list, open_library
+from todo_sessions import TaskTime
 from todo_sync import exchange, find_backup, join_list
 from todo_upgrade import check_import_source, copy_database, promote_upgrade, stage_upgrade
 
@@ -287,6 +288,65 @@ class FolderSyncTest(unittest.TestCase):
         self.send(self.b, self.a)
         for store in (self.a, self.b):
             self.assertEqual(store.get_by_id("b").time_spent_seconds, 300)
+
+    def test_concurrent_daily_debits_use_earlier_time_without_a_future_deficit(self):
+        self.a.sessions.start("b", self.now)
+        self.a.sessions.stop(self.now + timedelta(minutes=10))
+        self.send(self.a, self.b)
+        debit = self.now + timedelta(minutes=15)
+        for store in self.a, self.b:
+            store.sessions.adjust("b", -420, "Subtract seven minutes", debit)
+        self.send(self.a, self.b)
+        self.send(self.b, self.a)
+        for store in self.a, self.b:
+            self.assertEqual(store.sessions.totals(debit)["b"], TaskTime(660, 0))
+            with store.sessions.transaction() as db:
+                adjustments = db.execute("SELECT seconds,day_seconds FROM time_adjustments")
+                self.assertEqual([tuple(row) for row in adjustments], [(-420, -420)] * 2)
+
+        start = debit + timedelta(minutes=1)
+        stop = start + timedelta(minutes=1)
+        self.a.sessions.start("b", start)
+        self.assertEqual(self.a.sessions.totals(stop)["b"], TaskTime(720, 60))
+        self.a.sessions.stop(stop)
+        self.b.sessions.adjust("b", 120, "New work", stop)
+        self.send(self.b, self.a)
+        self.send(self.a, self.b)
+        for store in self.a, self.b:
+            reopened = open_library(store.path)
+            self.assertEqual(reopened.sessions.totals(stop)["b"], TaskTime(840, 180))
+            tomorrow = stop + timedelta(days=1)
+            self.assertEqual(reopened.sessions.totals(tomorrow)["b"], TaskTime(840, 0))
+
+    def test_late_daily_debit_does_not_consume_newer_work(self):
+        self.a.sessions.adjust("b", 600, "Shared ten minutes", self.now)
+        self.send(self.a, self.b)
+        debit = self.now + timedelta(minutes=2)
+        for store in self.a, self.b:
+            store.sessions.adjust("b", -420, "Subtract seven minutes", debit)
+        later = debit + timedelta(minutes=2)
+        self.a.sessions.adjust("b", 60, "After the subtraction", later)
+        self.send(self.a, self.b)
+        self.send(self.b, self.a)
+        for store in self.a, self.b:
+            self.assertEqual(store.sessions.totals(later)["b"], TaskTime(720, 60))
+
+    def test_debit_during_overlapping_sessions_uses_only_elapsed_work(self):
+        self.a.sessions.adjust("b", 300, "Shared five minutes", self.now)
+        self.send(self.a, self.b)
+        start = self.now + timedelta(minutes=1)
+        debit = start + timedelta(minutes=1)
+        stop = debit + timedelta(minutes=2)
+        for store in self.a, self.b:
+            store.sessions.start("b", start)
+            store.sessions.adjust("b", -300, "Overlapping correction", debit)
+            store.sessions.stop(stop)
+        self.send(self.a, self.b)
+        self.send(self.b, self.a)
+        for store in self.a, self.b:
+            # At debit: 5 shared + 2 elapsed - 10 = 3 minutes from prior work.
+            # The remaining two minutes on each timer are all new work.
+            self.assertEqual(store.sessions.totals(stop)["b"], TaskTime(960, 240))
 
     def test_priority_converges_and_later_observed_edit_beats_clock_skew(self):
         for store, priority, clock in ((self.a, "AA", 42), (self.b, "C", 15)):

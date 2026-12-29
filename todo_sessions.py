@@ -269,35 +269,55 @@ def import_time_state(db: sqlite3.Connection, as_of: datetime, config: AppConfig
 
 
 def _task_times(db: sqlite3.Connection, as_of: datetime) -> dict[str, TaskTime]:
-    """Intersect actual intervals with the requested local day, including elapsed time."""
+    """Apply daily corrections to work accrued by their recorded time.
+
+    Args:
+        db: Session database in the caller's read or write transaction.
+        as_of: Current aware local time, used for midnight and open intervals.
+
+    Returns:
+        Text task IDs mapped to lifetime and local-day seconds. Concurrent
+        subtractions can spend the same daily credit only once. Any excess
+        still reduces lifetime, but cannot consume later work.
+    """
     now = _instant(as_of)
     midnight = _instant(datetime.combine(as_of.date(), time.min, as_of.tzinfo))
     day = as_of.date().isoformat()
-    rows = db.execute(
-        """WITH intervals AS (
-               SELECT s.task_id, s.started_at, s.ended_at,
-                      COALESCE(s.ended_at, r.cutoff, :now) AS until_at
-               FROM work_sessions s LEFT JOIN timer_recoveries r
-                   ON r.session_id=s.id AND r.choice IS NULL
-           ), elapsed AS (
-               SELECT task_id,
-                      SUM(CASE WHEN ended_at IS NULL
-                               THEN MAX(0, until_at - started_at) ELSE 0 END) AS live,
-                      SUM(MAX(0, until_at - MAX(started_at, :midnight))) AS today
-               FROM intervals WHERE until_at >= :midnight OR ended_at IS NULL GROUP BY task_id
-           ), corrections AS (
-               SELECT task_id, SUM(day_seconds) AS today
-               FROM time_adjustments WHERE day=:day GROUP BY task_id
-           )
-           SELECT t.tid, b.banked_seconds + COALESCE(e.live, 0) AS total,
-                  COALESCE(d.seconds, 0) + COALESCE(e.today, 0) + COALESCE(c.today, 0) AS today
+    # Sweep interval boundaries and adjustments in recorded order, not delivery
+    # order. Each overlapping device contributes one second per elapsed second.
+    events = defaultdict(list)
+    live = defaultdict(int)
+    for task, start, end, running in db.execute(
+        """SELECT s.task_id, s.started_at, COALESCE(s.ended_at, r.cutoff, ?), s.ended_at IS NULL
+           FROM work_sessions s LEFT JOIN timer_recoveries r
+             ON r.session_id=s.id AND r.choice IS NULL
+           WHERE s.ended_at > ? OR s.ended_at IS NULL""", (now, midnight)
+    ):
+        if running:
+            live[task] = max(0, end - start)
+        if end > max(start, midnight):
+            events[task].append((max(start, midnight), 1, 0))
+            events[task].append((end, -1, 0))
+    for task, at, seconds in db.execute(
+        """SELECT task_id, recorded_at, SUM(day_seconds) FROM time_adjustments
+           WHERE day=? GROUP BY task_id, recorded_at""", (day,)
+    ):
+        events[task].append((at, 0, seconds))
+
+    totals = {}
+    for task, tid, banked, today in db.execute(
+        """SELECT t.id, t.tid, b.banked_seconds, COALESCE(d.seconds, 0)
            FROM tasks t JOIN task_balances b ON b.task_id=t.id
-           LEFT JOIN opening_days d ON d.task_id=t.id AND d.day=:day
-           LEFT JOIN elapsed e ON e.task_id=t.id
-           LEFT JOIN corrections c ON c.task_id=t.id""",
-        {"now": now, "midnight": midnight, "day": day},
-    )
-    return {row["tid"]: TaskTime(row["total"], row["today"]) for row in rows}
+           LEFT JOIN opening_days d ON d.task_id=t.id AND d.day=?""", (day,)
+    ):
+        previous, running = midnight, 0
+        for at, change, adjustment in sorted(events[task]):
+            today = max(0, today + (at - previous) * running + adjustment)
+            running += change
+            previous = at
+        total = banked + live[task]
+        totals[tid] = TaskTime(total, min(today, total))
+    return totals
 
 
 class SessionStore:
