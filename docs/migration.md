@@ -108,7 +108,8 @@ SQLite file or its private journal.
 | Both computers upgraded offline | A different marker, competing sync directories or a conflicted marker pauses exchange. Back up both local lists separately. Compare work manually before choosing one; unrelated imports cannot be merged safely. |
 | Changes arrive twice or out of order | Already applied changes are ignored. Dependent changes wait for earlier files. Missing files are republished from a computer that has them. |
 | Same task edited on two computers | Independent fields combine. Concurrent priorities and dates use the device timestamp and a stable tie-breaker. Completion and deletion win concurrent edits. A later reopen or undo can supersede an observed change. |
-| Descriptions differ | Use **Review descriptions** to edit all versions together. **Later** keeps the alternatives for review. Saving the description sends the result to the other computer. |
+| Descriptions differ | Use **Review descriptions** to edit all versions together. Editing or appending a note first opens review for just that task. **Later** cancels the edit and keeps both versions. Saving the merged description continues the edit. |
+| Two subtractions use the same daily credit | Today stops at zero. The rest comes from older work, not from later sessions or adjustments. Both original corrections stay in the history. |
 | A remote completion or deletion would hide a running timer | Stop the timer locally and sync again. Its finished interval is retained. |
 | Two subtractions would make the total negative | The incoming batch rolls back. Correct the subtraction on one computer, sync there and retry on the other. |
 | Damaged file or conflicting IDs | Keep backups of both computers. Restore the correct change file from a good copy before retrying. A failed batch does not partially apply. |
@@ -117,6 +118,8 @@ Folder sync trusts all writers. Hashes detect damaged files, not a malicious
 writer. The log and snapshots retain history including deleted content. No
 automatic log pruning is performed. Do not remove the marker or edit the
 change files. A check on one computer cannot lock Dropbox.
+
+See the [two-computer trial](folder-sync-trial.md) to test using a sample list.
 
 ### Existing local lists (step 6)
 
