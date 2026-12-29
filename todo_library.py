@@ -19,6 +19,7 @@ from todo_sessions import (
     DESKTOP_VERSION, DESKTOP_VERSIONS, SESSION_SCHEMA, SESSION_VERSION, SessionStore,
 )
 from todo_sqlite import SCHEMA
+from todo_sync import TABLES, description_conflicts, replay
 from todo_upgrade import (
     _check_sidecars, _file_digest, _publish, _verify_sources, copy_database, verify_database,
 )
@@ -56,13 +57,15 @@ def _snapshot_path(source: Path, purpose: str, now: datetime) -> Path:
     return destination
 
 
-def open_library(path: Path, *, create: bool = False, expected_id: str = "") -> SQLiteStore:
+def open_library(path: Path, *, create: bool = False, expected_id: str = "",
+                 desktop: bool = False) -> SQLiteStore:
     """Create an empty library or validate and open an existing one.
 
     Args:
         path: Local database path. Never implicitly create a missing library.
         create: Require a new path and initialize an empty desktop database.
         expected_id: Previously selected identity, checked on startup and reload.
+        desktop: Reject direct activation of a backup, even after renaming it.
 
     Returns:
         A desktop store ready to display, possibly with pending timer recovery.
@@ -84,6 +87,9 @@ def open_library(path: Path, *, create: bool = False, expected_id: str = "") -> 
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
             db.execute("BEGIN")
             version = verify_database(db)
+            if desktop and db.execute("SELECT 1 FROM sqlite_master WHERE name='folder_snapshot'").fetchone():
+                raise TodoFormatError("This is a backup. Import the original todo.txt to sync "
+                                      "or use File > Restore a backup for a separate copy.")
             if version in DESKTOP_VERSIONS:
                 identity, revision = db.execute("SELECT id, revision FROM desktop_library").fetchone()
                 if expected_id and expected_id != identity:
@@ -198,6 +204,18 @@ class SQLiteStore(TodoStore):
         self._saved: dict[str, TodoItem] = {}
         journal = path.with_name(path.name + ".upgrade")
         self.backup_journal = journal if journal.is_dir() else None
+        self.sync_error = ""
+        self.conflicts = {}
+        if self.backup_journal:
+            with self.sessions.transaction() as db:
+                installed = db.execute("SELECT 1 FROM sqlite_master WHERE name='folder_log'").fetchone()
+            if not installed:
+                # A first sync-capable backup becomes the common baseline. Earlier
+                # snapshots lack the history needed to catch up after a restore.
+                with self.sessions.transaction(write=True) as db:
+                    for statement in TABLES:
+                        db.execute(statement)
+            self.sessions.folder_sync = True
         self.backed_up_revision = -1
         self.next_backup_check = datetime.min
         self.backup_error = ""
@@ -262,8 +280,8 @@ class SQLiteStore(TodoStore):
             if candidate.is_file() and _file_digest(candidate) == previous["sha256"]:
                 destination = candidate
         if destination is None:
-            destination = _snapshot_path(todo, "backup", now)
-            copy_database(self.path, destination, expected_library=(identity, revision))
+            destination = _snapshot_path(todo, f"backup_{uuid.uuid4().hex[:12]}", now)
+            copy_database(self.path, destination, expected_library=(identity, revision), sync_snapshot=True)
             record = {"library_id": identity, "revision": revision, "day": today}
             if initial:
                 record.update(snapshot=destination.name, sha256=_file_digest(destination))
@@ -311,6 +329,8 @@ class SQLiteStore(TodoStore):
             rows = self._read_tasks(db, False)
             totals = self.sessions.totals(now)
             self.pending = self.sessions.pending_recovery()
+            if self.sessions.folder_sync:
+                self.conflicts = description_conflicts(db)
         current = {item.id: item for item in self.items}
         for index, row in enumerate(rows):
             if row.id in current:
@@ -323,6 +343,34 @@ class SQLiteStore(TodoStore):
         self.day = now.date()
         self.today = {tid: value.today_seconds for tid, value in totals.items()}
         self.read_at = now.timestamp()
+
+    def receive_changes(self, incoming: dict[str, str]) -> int:
+        """Apply unseen file contents by digest and return the number still waiting."""
+        if not self.sessions.folder_sync or self.has_unsaved_changes or self.pending:
+            raise TodoFormatError("Finish the local edit or timer decision before syncing.")
+        previous = self.sessions.revision
+        with self.sessions.transaction(write=True, receiving=True) as db:
+            waiting = replay(db, incoming)
+        if self.sessions.revision != previous:
+            self.reload()
+        return waiting
+
+    def resolve_description(self, task: str, text: str) -> None:
+        """Publish one combined description, superseding all reviewed versions.
+
+        Args:
+            task: Internal UUID of a conflicting active or archived task.
+            text: User-reviewed task text with optional +tags.
+        """
+        item = TodoItem(description=text)
+        if not item.description or task not in self.conflicts:
+            raise TodoFormatError("Choose a current conflict and a nonempty description.")
+        with self.sessions.transaction(write=True, resolve=task) as db:
+            db.execute("UPDATE tasks SET description=? WHERE id=?", (item.description, task))
+            db.execute("DELETE FROM task_tags WHERE task_id=?", (task,))
+            for label in set(item.projects):
+                _link_private_tag(db, task, label)
+        self.reload()
 
     def worked_today(self, item: TodoItem, now: datetime) -> int:
         """Add elapsed clock seconds only after the last totals snapshot."""

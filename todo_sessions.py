@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
 import json
@@ -13,6 +13,7 @@ from typing import Iterator
 import uuid
 
 from todo_core import AppConfig, TodoFormatError, format_timestamp, parse_timestamp
+from todo_sync import record_edits
 
 
 SESSION_VERSION = 2
@@ -161,7 +162,8 @@ def _legacy_time(value: str, as_of: datetime) -> datetime:
 def _start(db: sqlite3.Connection, task_id: str, at: datetime, operation: str) -> None:
     """Start a session under the local worker and device of this import."""
     started_at = _instant(at)
-    if db.execute("SELECT 1 FROM work_sessions WHERE ended_at > ? LIMIT 1", (started_at,)).fetchone():
+    if db.execute("""SELECT 1 FROM work_sessions JOIN local_identity USING(device_id)
+                     WHERE ended_at > ? LIMIT 1""", (started_at,)).fetchone():
         raise ValueError("The new timer would overlap previously recorded work. Check the clock.")
     db.execute(
         """INSERT INTO work_sessions
@@ -180,7 +182,7 @@ def _finish(db: sqlite3.Connection, session: sqlite3.Row, at: datetime, operatio
            revision=revision+1 WHERE id=?""",
         (_instant(at), int(at.utcoffset().total_seconds()), operation, session["id"]),
     )
-    db.execute("UPDATE tasks SET last_worked_at=? WHERE id=?",
+    db.execute("UPDATE tasks SET last_worked_at=MAX(COALESCE(last_worked_at,''),?) WHERE id=?",
                (format_timestamp(at), session["task_id"]))
 
 
@@ -306,13 +308,17 @@ class SessionStore:
         self._connection: sqlite3.Connection | None = None
         self.library_id = ""
         self.revision = 0
+        self.folder_sync = False
 
     @contextmanager
-    def transaction(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+    def transaction(self, *, write: bool = False, receiving: bool = False,
+                    resolve: str = "") -> Iterator[sqlite3.Connection]:
         """Share one transaction for a task mutation and its associated timer change.
 
         Args:
             write: Lock before reading the session and reject stale desktop views.
+            receiving: Apply existing folder operations without echoing them.
+            resolve: Task UUID to publish a confirmed description for.
 
         Yields:
             The current thread's connection for this store. Nested operations
@@ -336,12 +342,15 @@ class SessionStore:
                 )
             self._connection = db
             try:
-                yield db
-                if version in DESKTOP_VERSIONS and write:
+                recording = self.folder_sync and write and not receiving
+                with record_edits(db, resolve=resolve) if recording else nullcontext():
+                    yield db
+                changed = write and (not receiving or db.total_changes > 0)
+                if version in DESKTOP_VERSIONS and changed:
                     db.execute("UPDATE desktop_library SET revision=revision+1")
             finally:
                 self._connection = None
-        if self.library_id and write:
+        if self.library_id and changed:
             self.revision += 1
 
     @staticmethod

@@ -105,7 +105,7 @@ def verify_database(db: sqlite3.Connection) -> int:
 def copy_database(
     source: Path, destination: Path, *, restore: bool = False,
     expected_library: tuple[str, int] | None = None,
-    expected_id: str = "",
+    expected_id: str = "", sync_snapshot: bool = False,
 ) -> Path:
     """Back up or restore a consistent SQLite snapshot to a new path.
 
@@ -117,6 +117,7 @@ def copy_database(
         expected_library: The (desktop library ID, revision) to require for
             automatic and pre-upgrade snapshots.
         expected_id: Identity of the list being restored. Older revisions are allowed.
+        sync_snapshot: Mark a backup of a linked replica as eligible for joining.
 
     Returns:
         The verified destination path.
@@ -151,6 +152,11 @@ def copy_database(
                 original.backup(copy)
                 if restore and version in SESSION_VERSIONS:
                     copy.execute("UPDATE local_identity SET device_id=?", (uuid.uuid4().hex,))
+                    copy.execute("DROP TABLE IF EXISTS folder_snapshot")
+                elif sync_snapshot:
+                    copy.execute("CREATE TABLE folder_snapshot (created_at TEXT NOT NULL)")
+                    copy.execute("INSERT INTO folder_snapshot VALUES (?)",
+                                 (datetime.now().astimezone().isoformat(),))
         with closing(sqlite3.connect(temporary.resolve().as_uri() + "?mode=ro", uri=True)) as copy:
             verify_database(copy)
         _check_sidecars(destination)
@@ -246,6 +252,15 @@ def _verify_import(
 def check_import_source(path: Path) -> None:
     """Block upgrades when a marker or unresolved Dropbox conflict copy exists."""
     check_legacy_file(path)
+    # A synced folder can deliver the backup or changes before the marker.
+    if path.with_name(path.name + ".sync").exists() or any(
+        p.name.startswith(path.stem + "_backup_") and p.suffix == ".sqlite3"
+        for p in path.parent.iterdir()
+    ):
+        raise TodoFormatError(
+            f"An upgrade of {path.name} may already exist. Wait for the marker to sync "
+            "and reload instead of creating a second list."
+        )
     prefix = path.stem.casefold() + " ("
     if any(sibling.name.casefold().startswith(prefix)
            and "conflicted copy" in sibling.name.casefold()
