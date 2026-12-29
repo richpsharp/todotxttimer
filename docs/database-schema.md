@@ -109,3 +109,22 @@ deadline. The display compares open tasks with the computer's local date.
 - No account, membership or publication follows from a matching label.
   Text export keeps inline labels but cannot carry tag identities or due
   dates. A database backup preserves both.
+
+### Folder history on upgraded version 4 lists
+
+- `folder_log` stores the JSON for each local or applied change. The SHA-256
+  digest is both its key and its filename under `todo.txt.sync/<library ID>/`.
+  A unique device/sequence pair identifies each operation in that replica's
+  history. The `seen` map records each device's last observed sequence.
+  A file waits until its dependencies have been applied. Never compare the
+  local desktop revision across machines.
+- `folder_fields` keeps the last concurrent values per task and field. A
+  write supersedes only observed versions. Task UUIDs and opening balances
+  come from the common backup or a new-task change. Closed session and
+  adjustment rows travel once under their original IDs, never as summed totals.
+- Temporary triggers collect touched fields for one local transaction.
+  Logging commits or rolls back with the edit. Incoming changes are applied
+  without those triggers. Replaying an existing file does not create an echo.
+- `folder_snapshot` identifies a backup that can seed another synced computer.
+  Restoring removes this marker and assigns a fresh device ID. Only guided
+  setup writes the local journal that enables sync on the new installation.

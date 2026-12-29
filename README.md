@@ -36,21 +36,44 @@ to manage tasks. Updates and optional OpenAI reports still use the network.
 to a release with local list support. [Follow these steps](docs/migration.md#switching-from-multiuser)
 instead of importing your old text files a second time.
 
+### Use the same list on another computer
+
+1. Use a trusted folder shared between your computers, such as Dropbox.
+   Upgrade on one computer first. Stop the timer, choose **File → Sync now**,
+   and let Dropbox deliver the entire folder, including backups, the
+   `.migrated.json` marker and `todo.txt.sync`. Keep the working databases
+   outside Dropbox.
+2. Start the updated app on the other computer. If necessary, use **File →
+   Import todo.txt** to select the original list. Check the backup date and
+   task counts and choose **Restore latest backup**. This creates a local
+   copy and connects to the same folder. If you see a normal upgrade prompt
+   instead, cancel, wait for Dropbox, and use **File → Reload** or import again.
+3. Work offline as usual. The app checks at startup and every minute,
+   and sends outstanding changes on close. **File → Sync now** checks the
+   local folder immediately; it cannot force Dropbox to deliver files.
+   Only stopped intervals and saved adjustments travel. Stop your timer
+   before switching machines. Overlapping sessions count separately.
+
+If two descriptions change independently, **Review descriptions** lets you
+combine them. See [sync and recovery](docs/migration.md#folder-sync) for
+other conflicts. Do not edit the retired text files with older releases.
+
 **Automatic backups** go beside your original text list. For example,
-`work.txt` gets a snapshot named `work_backup_2026_12_23_09_30_00.sqlite3`.
+`work.txt` gets a snapshot named `work_backup_1ca9d2feaa03_2026_12_23_09_30_00.sqlite3`.
 The app takes the first backup after upgrading, then a daily backup when
 there are changes. It also saves outstanding changes when you close the
 app or switch lists. Older backups are retained.
 
-**Backups do not sync edits.** Dropbox can copy these snapshots, but the
-app never writes new work back to the text files. Anyone with access to
-the folder can read the entire backup, including the archive and timer
-history. If a backup fails, your work is still saved locally. The status
+**Backups and sync files serve different purposes.** Snapshots establish
+the initial local copy. Subsequent changes travel in separate files. Anyone
+with read access can see tasks, archive and history; anyone with write access
+can change your list. This is for your own trusted computers, not a public
+folder. If a backup fails, your work is still saved locally. The status
 bar shows a warning and the app retries automatically.
 
 **File → Back up local list** creates a timestamped copy. **File →
-Restore a backup** verifies a snapshot and opens a new local copy without
-replacing the backup or the current database.
+Restore a backup** creates a **standalone recovery copy**, not a synced
+computer. It does not replace the backup or the current database.
 **File → New local list** starts an empty list without changing the current
 one. New and separately restored lists have no original folder, so use
 manual backups for them. Keep active local lists outside synced folders.

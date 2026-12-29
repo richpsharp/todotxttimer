@@ -18,7 +18,7 @@
 
 ## Desktop upgrade
 
-The [desktop upgrade](../README.md#upgrade-your-task-list) is for one
+Start the [desktop upgrade](../README.md#upgrade-your-task-list) on one
 computer. Before upgrading, stop working on other computers and check
 that the original task list and archive are up to date. No account or
 internet connection is needed.
@@ -39,7 +39,7 @@ on macOS, or `$XDG_DATA_HOME` (default `~/.local/share`) on Linux.
    does it save the attempt ID in `pending_migration` and the target in
    `sqlite_file` before promotion. No text path is repurposed.
 2. It promotes the verified stage, backs up the version 2 database, then
-   prepares the desktop schema. It publishes a local-only companion marker
+   prepares the desktop schema. It publishes a companion marker
    with the library ID, import time and source fingerprints. It does not
    include local paths, credentials or task descriptions.
 3. It saves the selected library ID and shows the full path of the verified
@@ -70,14 +70,53 @@ on macOS, or `$XDG_DATA_HOME` (default `~/.local/share`) on Linux.
 | The app stopped during the upgrade | Restart. The app resumes a verified attempt without importing the text twice. If it had not verified yet, confirm the upgrade again. |
 | The backup folder is unavailable | Use **File > Back up local list** to make a manual backup elsewhere. The live database is on this computer. |
 | A timer was running | Answer the timer prompt once. **Stop at app close** credits only time through the saved close. A decision already saved will not be applied again. |
-| The old task file has a migration marker | Open the existing local list on the original computer or use **File > Restore a backup**. Do not delete the marker or start a second import. |
+| The old task file has a migration marker | Open the existing local list on the original computer. On another computer, follow the [folder sync](#folder-sync) prompt. Do not remove the marker. |
 
 The desktop uses the computer's current local offset when importing old
 timestamps. For historical offset changes, use the named-zone Python
 import from step 3 before opening a version 2 library. Keep the database,
 backups and journal private. SQLite does not write task changes to the
-originals or merge edits from another computer. Version 1 interchange
+originals or merge edits made by a text-only app. Version 1 interchange
 snapshots cannot be opened as live lists.
+
+### Folder sync
+
+The first sync-capable app opening an upgraded local list adds a change
+log and takes a new backup. Earlier snapshots remain usable for **File >
+Restore a backup** (standalone recovery) but cannot seed a synced list.
+New local lists and standalone restores have no shared folder.
+
+On the next computer, open the same original text list using the updated
+app. **Restore latest backup** uses the most recently modified eligible
+snapshot in this folder. **Choose backup** lets you select a specific one.
+The app checks SQLite integrity, the library ID and the snapshot's sync
+tables. It restores to a unique local path, assigns a new device ID and
+records local paths for future backups and sync. A live or paused session
+belongs to the original computer. Resolve it there to receive its time.
+
+Each installation checks the folder at startup and at 60-second intervals
+outside dialogs, or on **File > Sync now**. Closing or switching lists also
+publishes pending changes. If the folder disappears, the local transaction
+still records the edit and the next successful scan can publish it. The
+status indicates local folder access, not delivery to another computer.
+Keep the whole folder available offline. Do not share your config, live
+SQLite file or its private journal.
+
+| Situation | Behavior and recovery |
+| --- | --- |
+| Marker or snapshot missing | Wait for the entire folder. Reopen the latest app on the original machine if no sync-ready backup exists. Retry **Reload** or **Import todo.txt**. |
+| Both computers upgraded offline | A different marker, competing sync directories or a conflicted marker pauses exchange. Back up both local lists separately. Compare work manually before choosing one; unrelated imports cannot be merged safely. |
+| Changes arrive twice or out of order | Already applied changes are ignored. Dependent changes wait for earlier files. Missing files are republished from a computer that has them. |
+| Same task edited on two computers | Independent fields combine. Concurrent priorities and dates use the device timestamp and a stable tie-breaker. Completion and deletion win concurrent edits. A later reopen or undo can supersede an observed change. |
+| Descriptions differ | Use **Review descriptions** to edit all versions together. **Later** keeps the alternatives for review. Saving the description sends the result to the other computer. |
+| A remote completion or deletion would hide a running timer | Stop the timer locally and sync again. Its finished interval is retained. |
+| Two subtractions would make the total negative | The incoming batch rolls back. Correct the subtraction on one computer, sync there and retry on the other. |
+| Damaged file or conflicting IDs | Keep backups of both computers. Restore the correct change file from a good copy before retrying. A failed batch does not partially apply. |
+
+Folder sync trusts all writers. Hashes detect damaged files, not a malicious
+writer. The log and snapshots retain history including deleted content. No
+automatic log pruning is performed. Do not remove the marker or edit the
+change files. A check on one computer cannot lock Dropbox.
 
 ### Existing local lists (step 6)
 
@@ -103,8 +142,8 @@ present. The app never reads a destination path from the marker.
   left running. Unchanged revisions do not produce extra copies.
 - Use the SQLite backup API, checking the library ID and revision in the
   same read transaction. Verify the copy before publishing it beside the
-  original list as `<stem>_backup_YYYY_MM_DD_HH_MM_SS.sqlite3`. A same-second
-  collision adds a unique identifier before the timestamp. Record the
+  original list as `<stem>_backup_<unique>_YYYY_MM_DD_HH_MM_SS.sqlite3`.
+  The unique part avoids name clashes across computers. Record the
   successful revision and date in `backup.json` in the local upgrade journal.
 - If the folder or marker is missing, or a backup fails, keep working
   locally. Check the local list's status tooltip. The app retries after
