@@ -27,6 +27,39 @@ class TodoFormatError(ValueError):
     pass
 
 
+class MigrationMarkerError(OSError):
+    """The legacy file may have been superseded by a database."""
+
+    def __init__(self, path: Path, reason: str):
+        super().__init__(f"{path.name} is protected. {reason}")
+        self.path = path
+
+
+def check_legacy_file(path: Path) -> None:
+    """Reject marked paths without trusting or opening marker contents.
+
+    Args:
+        path: Task or archive path, including a proposed new filename.
+
+    Raises:
+        MigrationMarkerError: A marker exists or cannot safely be ruled out.
+    """
+    if path.name.lower().endswith(".migrated.json"):
+        raise MigrationMarkerError(path, "A migration marker is not a task file.")
+    try:
+        for candidate in dict.fromkeys((path.absolute(), path.resolve())):
+            marker = candidate.with_name(candidate.name + ".migrated.json")
+            try:
+                marker.lstat()
+            except FileNotFoundError:
+                continue
+            raise MigrationMarkerError(path, f"Migration marker found:\n{marker}")
+    except MigrationMarkerError:
+        raise
+    except OSError as exc:
+        raise MigrationMarkerError(path, f"Could not check for a migration marker.\n{exc}") from exc
+
+
 def is_date_string(value: str | None) -> bool:
     if not value or not DATE_RE.fullmatch(value):
         return False
@@ -130,6 +163,7 @@ class TodoItem:
     line_index: int = -1
     task_id: str | None = None
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    due_date: str | None = None
 
     def __post_init__(self) -> None:
         self.priority = normalize_priority(self.priority)
@@ -137,6 +171,7 @@ class TodoItem:
             self.task_id = validate_task_id(self.task_id)
         self.creation_date = parse_date_string(self.creation_date)
         self.completion_date = parse_date_string(self.completion_date)
+        self.due_date = parse_date_string(self.due_date)
         self.time_spent_seconds = max(0, int(self.time_spent_seconds))
         if isinstance(self.timer_started_at, str):
             self.timer_started_at = parse_timestamp(self.timer_started_at)
@@ -149,6 +184,11 @@ class TodoItem:
         if self.task_id is None:
             self.task_id = validate_task_id(self.id)
         return self.task_id
+
+    @property
+    def legacy_time_key(self) -> str:
+        """Return the date/description key used for daily time before persisted IDs."""
+        return json.dumps([self.creation_date or "", self.description], separators=(",", ":"))
 
     @property
     def projects(self) -> list[str]:
@@ -191,6 +231,9 @@ class TodoItem:
 class AppConfig:
     last_file: str = ""
     archive_file: str = ""
+    sqlite_file: str = ""
+    sqlite_library_id: str = ""
+    pending_migration: str = ""
     update_repository: str = "origin"
     update_branch: str = "main"
     check_updates_on_startup: bool = True
@@ -209,6 +252,13 @@ class AppConfig:
     worked_today_date: str = ""
     worked_today_seconds: dict[str, int] = field(default_factory=dict)
     worked_today_active_started_at: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def text_list_to_upgrade(self) -> Path | None:
+        """Return the original list only if no local database has been selected."""
+        if self.sqlite_file or self.sqlite_library_id or self.pending_migration or not self.last_file:
+            return None
+        return Path(self.last_file).absolute()
 
 
 @dataclass(frozen=True, slots=True)
@@ -235,7 +285,7 @@ class TodoFileChange:
     task_diff: TodoTaskLineDiff
 
 
-def _atomic_write(path: Path, content: str) -> None:
+def _atomic_write(path: Path, content: str, *, legacy_paths: tuple[Path, ...] = ()) -> None:
     temp_name = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -248,6 +298,9 @@ def _atomic_write(path: Path, content: str) -> None:
             handle.write(content)
 
         for attempt in range(10):
+            # A marker can arrive while the temporary file or a lock is pending.
+            for legacy_path in legacy_paths:
+                check_legacy_file(legacy_path)
             try:
                 Path(temp_name).replace(path)
                 return
@@ -477,6 +530,11 @@ class ConfigStore:
             data = json.loads(self.path.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 raise ValueError("Config file must contain a JSON object.")
+            if data.get("pending_private"):
+                raise TodoFormatError(
+                    "This profile has an unfinished sync setup. Reopen it with the "
+                    "multiuser version before switching. Your files have not been changed."
+                )
             defaults = AppConfig()
             filtered = {
                 setting.name: data[setting.name]
@@ -504,6 +562,9 @@ class ConfigStore:
                     pass
                 del config.worked_today_active_started_at[key]
             return config
+        except TodoFormatError:
+            # An interrupted enrollment is not corrupt settings. Never replace its journal.
+            raise
         except (OSError, ValueError) as exc:
             self._needs_backup = True
             self.load_message = f"Could not load config: {exc}"
@@ -531,6 +592,8 @@ class ConfigStore:
 
 
 class TodoStore:
+    editable_fields = frozenset({"description", "priority", "creation_date", "completed", "completion_date"})
+
     def __init__(self) -> None:
         self.path: Path | None = None
         self.items: list[TodoItem] = []
@@ -544,9 +607,11 @@ class TodoStore:
 
     def load(self, path: str | os.PathLike[str]) -> list[TodoItem]:
         file_path = Path(path)
+        check_legacy_file(file_path)
         return self.load_content(file_path, file_path.read_text(encoding="utf-8-sig"))
 
     def load_content(self, file_path: Path, content: str) -> list[TodoItem]:
+        check_legacy_file(file_path)
         items = []
         ids = set()
         for index, line in enumerate(content.splitlines()):
@@ -569,11 +634,13 @@ class TodoStore:
         self._clean_serialization = self.serialize_content()
         return self.items
 
-    def save(self) -> None:
+    def save(self, *, archive_path: Path | None = None) -> None:
+        """Save the current list, guarding both paths during an archive operation."""
         if self.path is None:
             raise RuntimeError("No todo.txt file is loaded.")
         content = self.serialize_content()
-        _atomic_write(self.path, content)
+        paths = (self.path,) if archive_path is None else (archive_path, self.path)
+        _atomic_write(self.path, content, legacy_paths=paths)
         self.loaded_content = self._clean_serialization = content
         for index, item in enumerate(self.items):
             item.line_index = index
@@ -593,6 +660,8 @@ class TodoStore:
         if not completed:
             return 0
         file_path = Path(archive_path)
+        check_legacy_file(self.path)
+        check_legacy_file(file_path)
         if file_path.exists() and file_path.samefile(self.path):
             raise ValueError("Choose a different file for the archive.")
         file_path.parent.mkdir(parents=True, exist_ok=True)
@@ -606,17 +675,17 @@ class TodoStore:
         )
         separator = "" if not existing or existing.endswith("\n") else "\n"
         appended = f"{existing}{separator}{archive_lines}\n"
-        _atomic_write(file_path, appended)
+        _atomic_write(file_path, appended, legacy_paths=(self.path, file_path))
 
         previous_items = self.items
         self.items = [item for item in self.items if not item.completed]
         try:
-            self.save()
+            self.save(archive_path=file_path)
         except Exception:
             self.items = previous_items
             # A failed second write must not duplicate tasks on the next attempt.
             if file_path.read_text(encoding="utf-8") == appended:
-                _atomic_write(file_path, existing)
+                _atomic_write(file_path, existing, legacy_paths=(file_path,))
             raise
         return len(completed)
 
@@ -689,11 +758,8 @@ class TodoStore:
 
     def update_item(self, item_id: str, **changes: object) -> TodoItem:
         item = self.get_by_id(item_id)
-        editable = {
-            "description", "priority", "creation_date", "completed", "completion_date"
-        }
         for key in changes:
-            if key not in editable:
+            if key not in self.editable_fields:
                 raise AttributeError(key)
         validated = replace(item, **changes)
         if "description" in changes:

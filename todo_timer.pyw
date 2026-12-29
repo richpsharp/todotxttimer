@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 from queue import Empty, SimpleQueue
 import re
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -22,11 +23,13 @@ import webbrowser
 from todo_core import (
     AppConfig,
     ConfigStore,
+    MigrationMarkerError,
     TodoFileChange,
     TodoFileShadow,
     TodoFormatError,
     TodoItem,
     TodoStore,
+    check_legacy_file,
     compose_task_description,
     extract_first_url,
     format_duration,
@@ -41,6 +44,9 @@ from todo_core import (
     split_task_description_tags,
 )
 from todo_report import generate_openai_report, report_tasks_in_range
+from todo_library import SQLiteStore, mark_converted_list, open_library
+from todo_sync import Backup, exchange, find_backup, join_list, read_marker
+from todo_upgrade import _file_digest, check_import_source, copy_database, promote_upgrade, stage_upgrade
 
 APP_TITLE = "TodoTimerTXT"
 DEFAULT_IDLE_TIMEOUT_MINUTES = 10
@@ -52,17 +58,20 @@ TREE_COLUMN_LABELS = {
     "done": "✓",
     "priority": "⚑",
     "created": "Created",
+    "due": "Due",
     "lastworked": "Last worked",
     "spent": "Total",
     "today": "Today",
     "task": "Task",
 }
 TREE_COLUMNS = tuple(TREE_COLUMN_LABELS)
+TEXT_COLUMNS = tuple(column for column in TREE_COLUMNS if column != "due")
 COLUMN_TIPS = {
     "projects": "Project tags. Use +tag in Match to filter.",
     "done": "Completed. Press X to complete or reopen a task.",
     "priority": "Priority, from A to Z.",
     "created": "Date the task was created.",
+    "due": "Due date. ! marks overdue tasks. Undated tasks sort last.",
     "lastworked": "Last date worked, or Running for an active timer.",
     "spent": "All time recorded for this task, including the current session.",
     "today": "Time recorded for this task since midnight.",
@@ -73,6 +82,7 @@ TREE_COLUMN_OPTIONS = {
     "done": (34, "center", False),
     "priority": (42, "center", False),
     "created": (104, "center", False),
+    "due": (116, "center", False),
     "lastworked": (108, "center", False),
     "spent": (104, "center", False),
     "today": (94, "center", False),
@@ -438,6 +448,44 @@ def close_modal_dialog(dialog: tk.Toplevel) -> None:
     except tk.TclError:
         pass
     dialog.destroy()
+
+
+class JoinListDialog(tk.Toplevel):
+    """Confirm a verified local replica without asking for a database location."""
+
+    def __init__(self, master: tk.Misc, backup: Backup | None, detail: str):
+        super().__init__(master)
+        self.title("Set up this computer")
+        self.transient(master)
+        self.result = None
+        body = ttk.Frame(self, padding=16)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text="This list was already upgraded.", font="TkHeadingFont").pack(anchor="w")
+        if backup:
+            detail = (f"{backup.path.name}\n{backup.modified:%Y-%m-%d %H:%M:%S}  |  "
+                      f"{backup.tasks} tasks  |  {backup.archived} archived")
+        ttk.Label(body, text=detail, wraplength=480).pack(anchor="w", pady=12)
+        ttk.Label(body, wraplength=480, text=(
+            "Restore a local copy and sync tasks and recorded time through the original folder. "
+            "Timers stay on the computer where they started. Only join a folder you trust."
+        )).pack(anchor="w")
+        buttons = ttk.Frame(body)
+        buttons.pack(anchor="e", pady=(16, 0))
+        cancel = ttk.Button(buttons, text="Cancel", command=lambda: close_modal_dialog(self))
+        cancel.pack(side="right")
+        ttk.Button(buttons, text="Choose backup...", command=lambda: self._finish("choose")).pack(
+            side="right", padx=8)
+        focus = cancel
+        if backup:
+            focus = ttk.Button(buttons, text="Restore latest backup",
+                               command=lambda: self._finish("latest"))
+            focus.pack(side="right")
+        self.bind("<Escape>", lambda event: close_modal_dialog(self))
+        activate_modal_dialog(self, master, focus_widget=focus, min_width=500)
+
+    def _finish(self, result: str) -> None:
+        self.result = result
+        close_modal_dialog(self)
 
 
 class UpdateSourceDialog(tk.Toplevel):
@@ -1087,7 +1135,7 @@ def get_system_idle_seconds() -> int | None:
 
 class TaskDialog(tk.Toplevel):
     def __init__(
-        self, master: tk.Misc, title: str, item: TodoItem
+        self, master: tk.Misc, title: str, item: TodoItem, *, local_list: bool = False
     ):
         super().__init__(master)
         self.title(title)
@@ -1097,6 +1145,7 @@ class TaskDialog(tk.Toplevel):
 
         self.priority_var = tk.StringVar(value=item.priority or "")
         self.created_var = tk.StringVar(value=item.creation_date or "")
+        self.due_var = tk.StringVar(value=item.due_date or "") if local_list else None
         self.completed_var = tk.BooleanVar(value=item.completed)
         self.completed_date_var = tk.StringVar(value=item.completion_date or "")
         self.time_spent_var = tk.StringVar(
@@ -1153,41 +1202,54 @@ class TaskDialog(tk.Toplevel):
             row=3, column=1, sticky="w", pady=4
         )
 
+        if local_list:
+            ttk.Label(body, text="Due").grid(row=4, column=0, sticky="w", pady=4)
+            deadline = ttk.Frame(body)
+            deadline.grid(row=4, column=1, sticky="w", pady=4)
+            ttk.Entry(deadline, textvariable=self.due_var, width=18).pack(side="left")
+            ttk.Label(deadline, text="YYYY-MM-DD", style="Small.TLabel").pack(side="left", padx=8)
+            ttk.Button(deadline, text="Today", command=lambda: self.due_var.set(
+                date.today().isoformat()
+            )).pack(side="left")
+            ttk.Button(deadline, text="Clear", command=lambda: self.due_var.set("")).pack(
+                side="left", padx=4
+            )
+
         ttk.Checkbutton(
             body,
             text="Completed",
             variable=self.completed_var,
             command=self._toggle_completion,
-        ).grid(row=4, column=1, sticky="w", pady=4)
+        ).grid(row=5, column=1, sticky="w", pady=4)
 
         ttk.Label(body, text="Completed date").grid(
-            row=5, column=0, sticky="w", padx=(0, 8), pady=4
+            row=6, column=0, sticky="w", padx=(0, 8), pady=4
         )
         self.completed_entry = ttk.Entry(
             body, textvariable=self.completed_date_var, width=18
         )
-        self.completed_entry.grid(row=5, column=1, sticky="w", pady=4)
+        self.completed_entry.grid(row=6, column=1, sticky="w", pady=4)
 
         ttk.Separator(body, orient="horizontal").grid(
-            row=6, column=0, columnspan=2, sticky="ew", pady=8
+            row=7, column=0, columnspan=2, sticky="ew", pady=8
         )
 
         ttk.Label(body, text="Tracked time").grid(
-            row=7, column=0, sticky="w", padx=(0, 8), pady=4
-        )
-        ttk.Entry(
-            body, textvariable=self.time_spent_var, width=18, state="readonly"
-        ).grid(row=7, column=1, sticky="w", pady=4)
-
-        ttk.Label(body, text="Last worked").grid(
             row=8, column=0, sticky="w", padx=(0, 8), pady=4
         )
         ttk.Entry(
-            body, textvariable=self.last_worked_var, width=22, state="readonly"
+            body, textvariable=self.time_spent_var, width=18, state="readonly"
         ).grid(row=8, column=1, sticky="w", pady=4)
 
+        ttk.Label(body, text="Last worked").grid(
+            row=9, column=0, sticky="w", padx=(0, 8), pady=4
+        )
+        ttk.Entry(
+            body, textvariable=self.last_worked_var, width=22, state="readonly"
+        ).grid(row=9, column=1, sticky="w", pady=4)
+
         button_row = ttk.Frame(body)
-        button_row.grid(row=9, column=0, columnspan=2, sticky="e", pady=(12, 0))
+        button_row.grid(row=10, column=0, columnspan=2, sticky="e", pady=(12, 0))
         ttk.Button(
             button_row,
             text="Cancel",
@@ -1226,6 +1288,7 @@ class TaskDialog(tk.Toplevel):
             )
             return
         created = self.created_var.get().strip()
+        due = self.due_var.get().strip() if self.due_var is not None else ""
         completed = self.completed_var.get()
         completed_date = self.completed_date_var.get().strip()
 
@@ -1233,6 +1296,9 @@ class TaskDialog(tk.Toplevel):
             messagebox.showerror(
                 APP_TITLE, "Created date must be YYYY-MM-DD.", parent=self
             )
+            return
+        if due and not is_date_string(due):
+            messagebox.showerror(APP_TITLE, "Enter a valid due date as YYYY-MM-DD.", parent=self)
             return
         if completed and completed_date and not is_date_string(completed_date):
             messagebox.showerror(
@@ -1254,6 +1320,8 @@ class TaskDialog(tk.Toplevel):
             "completed": completed,
             "completion_date": completed_date or None,
         }
+        if self.due_var is not None:
+            self.result["due_date"] = due or None
         close_modal_dialog(self)
 
 
@@ -1709,7 +1777,6 @@ class TodoTimerApp:
         self.config.column_widths = self.normalized_tree_column_widths(
             self.config.column_widths
         )
-        worked_today_date_changed = self.roll_over_worked_today_if_date_changed()
         self.sort_mode = self.config.sort_mode or "priority"
         self.column_sort_column = (
             self.config.column_sort_column
@@ -1740,6 +1807,9 @@ class TodoTimerApp:
         self.active_without_timer_prompt_open = False
         self.active_without_timer_prompt_shown = False
         self.external_todo_change_prompt_open = False
+        self.checking_originals = False
+        self.syncing_store = None
+        self.legacy_review = ""
         self.next_external_todo_check_at = (
             datetime.now() + timedelta(seconds=EXTERNAL_TODO_CHECK_SECONDS)
         )
@@ -1753,7 +1823,7 @@ class TodoTimerApp:
         self.project_filter_var = tk.StringVar(
             value=self.config.project_filter.strip()
         )
-        self.status_var = tk.StringVar(value="Open a todo.txt file to begin.")
+        self.status_var = tk.StringVar(value="Open or create a local list to begin.")
         self.filter_status_var = tk.StringVar(value="")
         self.config_status_var = tk.StringVar(value="")
         self.todo_status_var = tk.StringVar(value="")
@@ -1767,6 +1837,7 @@ class TodoTimerApp:
         self.hidden_addition: TodoItem | None = None
         self.deleted_task: DeletedTask | None = None
         self.todo_save_pending = False
+        self.migration_blocked = False
         self.tree_tip_after: str | None = None
         self._last_saved_column_widths: dict[str, int] = {}
 
@@ -1782,24 +1853,31 @@ class TodoTimerApp:
             except tk.TclError:
                 pass
 
-        last_file = self.config.last_file.strip()
-        if last_file:
-            self.open_file(last_file)
+        if self.config.sqlite_file:
+            if not self.config.pending_migration:
+                self.open_sqlite(Path(self.config.sqlite_file), startup=True)
+        elif self.config.sqlite_library_id or self.config.pending_migration:
+            self.migration_blocked = True
+            self.status_var.set(
+                "Local list path missing. Use File > Open local list or Restore a backup."
+            )
+        elif self.config.last_file:
+            # Do not activate the old timer or write a text baseline before upgrading.
+            self.migration_blocked = True
+            self.path_var.set(self.config.last_file)
+            self.status_var.set("Your task list needs an upgrade.")
         self.update_connection_status()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
-        self.root.after(
-            250, self.finish_startup_after_window_is_visible, worked_today_date_changed
-        )
+        self.root.after(250, self.finish_startup_after_window_is_visible)
 
-    def finish_startup_after_window_is_visible(
-        self,
-        worked_today_date_changed: bool,
-    ) -> None:
-        """Delay timer recovery until the parent window can own a dialog."""
-        self.restore_daily_timers()
-        self.recover_left_running_timer()
-        if self.store.running_items() or worked_today_date_changed:
-            self.save_current_config()
+    def finish_startup_after_window_is_visible(self) -> None:
+        """Show upgrade and timer recovery prompts only after the main window maps."""
+        if isinstance(self.store, SQLiteStore):
+            self.recover_sqlite_timer()
+        elif self.config.text_list_to_upgrade or (
+            self.config.pending_migration and self.config.sqlite_file
+        ):
+            self.reload_file()
 
         self._tick()
         self.root.after(1000, lambda: self.check_for_updates(manual=False))
@@ -1841,7 +1919,7 @@ class TodoTimerApp:
             key: max(body.measure(sample) + 20, heading.measure(TREE_COLUMN_LABELS[key] + " ↑") + 14)
             for key, sample in (
                 ("done", ""), ("priority", "A"),
-                ("created", "2000-12-31"), ("lastworked", "not started"),
+                ("created", "2000-12-31"), ("due", "! 2000-12-31"), ("lastworked", "not started"),
                 ("spent", "00:00:00 ▶"), ("today", "00:00:00"),
             )
         }
@@ -1891,14 +1969,16 @@ class TodoTimerApp:
         menu = tk.Menu(self.root)
 
         file_menu = tk.Menu(menu, tearoff=False)
+        self.file_menu = file_menu
+        self.storage_menu_state = None
+        file_menu.add_command(label="New local list...", command=lambda: self.choose_sqlite("new"))
         file_menu.add_command(
-            label="Open todo.txt...",
+            label="Open local list...",
             accelerator=shortcut_label("open_file"),
-            command=self.choose_file,
+            command=lambda: self.choose_sqlite("open"),
         )
-        file_menu.add_command(
-            label="Create new todo.txt...", command=self.create_new_file
-        )
+        file_menu.add_command(label="Import todo.txt...", command=self.upgrade_text_list)
+        file_menu.add_command(label="Sync now", command=self.sync_folder)
         file_menu.add_command(
             label="Reload",
             accelerator=shortcut_label("reload_file"),
@@ -1911,17 +1991,12 @@ class TodoTimerApp:
         )
         file_menu.add_separator()
         file_menu.add_command(
-            label="Open archive.txt...",
-            command=self.choose_archive_file,
-        )
-        file_menu.add_command(
-            label="Create new archive.txt...",
-            command=self.create_new_archive_file,
-        )
-        file_menu.add_command(
             label="Archive completed tasks",
             command=self.archive_completed_tasks,
         )
+        file_menu.add_separator()
+        file_menu.add_command(label="Back up local list...", command=lambda: self.choose_sqlite("backup"))
+        file_menu.add_command(label="Restore a backup...", command=lambda: self.choose_sqlite("restore"))
         file_menu.add_separator()
         file_menu.add_command(label="Exit", command=self.on_close)
         menu.add_cascade(label="File", menu=file_menu)
@@ -2216,6 +2291,7 @@ class TodoTimerApp:
         self.tree = ttk.Treeview(
             table_frame,
             columns=TREE_COLUMNS,
+            displaycolumns=TREE_COLUMNS if self.config.sqlite_file else TEXT_COLUMNS,
             show="headings",
             selectmode="browse",
         )
@@ -2224,6 +2300,7 @@ class TodoTimerApp:
             self.tree.column(
                 column,
                 width=self.tree_column_width(column),
+                minwidth=140 if column == "task" else MIN_TREE_COLUMN_WIDTH,
                 anchor=anchor,
                 stretch=stretch,
             )
@@ -2240,7 +2317,17 @@ class TodoTimerApp:
             table_frame, orient="vertical", command=self.tree.yview
         )
         y_scroll.grid(row=0, column=1, sticky="ns")
-        self.tree.configure(yscrollcommand=y_scroll.set)
+        x_scroll = ttk.Scrollbar(table_frame, orient="horizontal", command=self.tree.xview)
+        x_scroll.grid(row=1, column=0, sticky="ew")
+
+        def fit_columns(first, last):
+            x_scroll.set(first, last)
+            if float(first) == 0 and float(last) == 1:
+                x_scroll.grid_remove()
+            else:
+                x_scroll.grid()
+
+        self.tree.configure(yscrollcommand=y_scroll.set, xscrollcommand=fit_columns)
 
         self.tree.tag_configure("completed", foreground="#637080")
         self.tree.tag_configure("running", background="#e3f5eb", font=self.strong_font)
@@ -2377,6 +2464,17 @@ class TodoTimerApp:
             ),
         )
         self.archive_status_tooltip = ToolTip(self.archive_status_label)
+        self.legacy_review_button = ttk.Button(
+            connection_frame, text="Review old files",
+            command=lambda: messagebox.showwarning(APP_TITLE, self.legacy_review, parent=self.root),
+        )
+        self.legacy_review_button.grid(row=0, column=3, padx=(10, 0))
+        self.legacy_review_button.grid_remove()
+        self.conflict_button = ttk.Button(
+            connection_frame, text="Review descriptions", command=self.review_descriptions,
+        )
+        self.conflict_button.grid(row=0, column=4, padx=(10, 0))
+        self.conflict_button.grid_remove()
 
     def layout_session(self, event: tk.Event) -> None:
         # At large text sizes, put the actions beside the detail line to leave room for the title.
@@ -2481,11 +2579,18 @@ class TodoTimerApp:
             region = self.tree.identify_region(event.x, event.y)
             if region == "heading" and column:
                 text = COLUMN_TIPS[column]
-            elif region == "cell" and column in ("projects", "task"):
+            elif region == "cell" and column in ("projects", "task", "due"):
                 item_id = self.tree.identify_row(event.y)
                 if not item_id:
                     return
-                text = self.store.get_by_id(item_id).description
+                item = self.store.get_by_id(item_id)
+                if column == "due":
+                    if not item.due_date:
+                        return
+                    overdue = not item.completed and item.due_date < self.today_string()
+                    text = f"Overdue since {item.due_date}" if overdue else f"Due {item.due_date}"
+                else:
+                    text = item.description
             else:
                 return
             self.tree_tip.set_text(text)
@@ -2495,7 +2600,7 @@ class TodoTimerApp:
 
     def _bind_shortcuts(self) -> None:
         self.bind_app_shortcut("find_task", self.focus_filter)
-        self.bind_app_shortcut("open_file", self.choose_file)
+        self.bind_app_shortcut("open_file", lambda: self.choose_sqlite("open"))
         self.bind_app_shortcut("save_file", self.save_file)
         self.bind_app_shortcut("reload_file", self.reload_file)
         self.bind_app_shortcut(
@@ -2550,8 +2655,9 @@ class TodoTimerApp:
         self.last_app_activity_at = datetime.now()
 
     def sync_config_from_state(self) -> None:
-        self.config.last_file = self.path_var.get().strip()
-        self.config.archive_file = self.archive_path_var.get().strip()
+        if not self.config.sqlite_file and not self.migration_blocked:
+            self.config.last_file = self.path_var.get().strip()
+            self.config.archive_file = self.archive_path_var.get().strip()
         self.config.project_filter = self.project_filter_var.get().strip()
         self.config.column_widths = self.current_tree_column_widths()
         self.config.window_geometry = self.root.geometry()
@@ -2641,7 +2747,7 @@ class TodoTimerApp:
 
     def accept_current_todo_file_as_baseline(self) -> None:
         """Stores the current todo.txt file as the external-change baseline."""
-        if self.store.path is None:
+        if self.store.path is None or self.legacy_file_blocked():
             return
         self.todo_save_pending = False
         self.deleted_task = None
@@ -2657,9 +2763,93 @@ class TodoTimerApp:
             datetime.now() + timedelta(seconds=EXTERNAL_TODO_CHECK_SECONDS)
         )
 
+    def legacy_file_blocked(self, error: MigrationMarkerError | None = None) -> bool:
+        """Stop using a migrated list until an explicit open succeeds.
+
+        Args:
+            error: A marker detected by a late storage check, if any.
+
+        Returns:
+            True when the current list must not be changed or reloaded in place.
+        """
+        if isinstance(self.store, SQLiteStore):
+            if self.store.pending or self.config.pending_migration:
+                self.status_var.set("Resolve the pending timer before editing. Use File > Reload.")
+                return True
+            return False
+        if self.migration_blocked:
+            self.status_var.set("List protected. Open a different list to continue.")
+            return True
+        if error is None:
+            if self.store.path is None:
+                return False
+            try:
+                check_legacy_file(self.store.path)
+                return False
+            except MigrationMarkerError as exc:
+                error = exc
+
+        self.migration_blocked = True
+        now = datetime.now()
+        running = self.store.running_items()
+        for item in running:
+            self.finish_worked_today_segment(item, now)
+            item.stop_timer(now)
+        self.todo_save_pending = self.store.has_unsaved_changes
+        self.status_var.set("List protected. No further changes will be saved to this file.")
+        if self.store.path:
+            self.refresh_tree()
+        message = (
+            f"{error}\n\nThis list may have been upgraded on another computer. "
+            "Use File > Open local list on the computer where you upgraded, "
+            "or import a different text list."
+        )
+        if running:
+            message += "\nThe timer was stopped in this window only."
+        if self.todo_save_pending:
+            if messagebox.askyesno(
+                APP_TITLE,
+                message + "\n\nSave your unsaved work to a separate recovery file? "
+                "You can also do this later with File > Save.",
+                parent=self.root,
+            ):
+                self.save_recovery_copy()
+        else:
+            messagebox.showwarning(APP_TITLE, message, parent=self.root)
+        return True
+
+    def save_recovery_copy(self) -> bool:
+        """Write the protected in-memory list to a new file, never its original."""
+        path = filedialog.asksaveasfilename(
+            title="Save recovery copy",
+            initialfile=f"{self.store.path.stem}_recovery_{datetime.now():%Y_%m_%d_%H_%M_%S}.txt",
+            defaultextension=".txt",
+            filetypes=self.text_filetypes(),
+            confirmoverwrite=False,
+            parent=self.root,
+        )
+        if not path:
+            return False
+        destination = Path(path)
+        try:
+            check_legacy_file(destination)
+            if destination.resolve() == self.store.path.resolve():
+                raise ValueError("Choose a different filename for the recovery copy.")
+            content = self.store.serialize_content()
+            with destination.open("x", encoding="utf-8") as output:
+                output.write(content)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror(APP_TITLE, f"Could not save recovery copy.\n{exc}", parent=self.root)
+            return False
+        self.todo_save_pending = False
+        self.status_var.set(f"Recovery copy saved to {destination}")
+        return True
+
     def confirm_todo_save_target_is_current(self) -> bool:
         """Return False after a reload or cancellation."""
         self.ensure_file_loaded()
+        if self.legacy_file_blocked():
+            return False
         if not self.store.path.exists():
             recreate = messagebox.askyesno(
                 APP_TITLE,
@@ -2669,7 +2859,7 @@ class TodoTimerApp:
             if not recreate:
                 self.refresh_tree()
                 self.status_var.set("The file is missing. Changes are still unsaved.")
-            return recreate
+            return recreate and not self.legacy_file_blocked()
         change = self.todo_shadow.detect_external_change(
             self.store.path, self.store.loaded_content
         )
@@ -2690,6 +2880,8 @@ class TodoTimerApp:
             ),
             parent=self.root,
         )
+        if self.legacy_file_blocked():
+            return False
         if choice is True:
             self.reload_external_change(change)
             self.status_var.set("Reloaded todo.txt after external changes.")
@@ -2726,6 +2918,21 @@ class TodoTimerApp:
         self.refresh_tree()
 
     def confirm_pending_edits(self) -> bool:
+        """Check for a late marker and offer recovery before switching lists or closing."""
+        if isinstance(self.store, SQLiteStore) and not self.store.has_unsaved_changes:
+            return True
+        if not self.migration_blocked and self.legacy_file_blocked():
+            return not self.todo_save_pending
+        if self.migration_blocked:
+            if not self.todo_save_pending:
+                return True
+            choice = messagebox.askyesnocancel(
+                APP_TITLE,
+                "Save a separate recovery copy before leaving this protected list?\n"
+                "No discards unsaved work. Cancel keeps this window open.",
+                default=messagebox.CANCEL, parent=self.root,
+            )
+            return self.save_recovery_copy() if choice else choice is False
         if not self.store.has_unsaved_changes:
             return True
         choice = messagebox.askyesnocancel(
@@ -2743,13 +2950,31 @@ class TodoTimerApp:
             messagebox.showerror(APP_TITLE, str(exc), parent=self.root)
             return False
 
-    def save_todo_file(self) -> bool:
-        """Return False if a conflict led to cancellation or reload."""
+    def save_todo_file(self, **timer_action) -> bool:
+        """Save edits to the active store only, returning False on cancellation or rollback.
+
+        Args:
+            **timer_action: SQLiteStore.save options for a timer change or undo
+                committed with the edited rows. Text mode updates items directly.
+        """
+        if isinstance(self.store, SQLiteStore):
+            try:
+                self.store.save(**timer_action)
+                return True
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                self.refresh_tree()
+                messagebox.showerror(APP_TITLE, f"Could not save the change to your local list.\n{exc}",
+                                     parent=self.root)
+                return False
         try:
             if not self.confirm_todo_save_target_is_current():
-                self.todo_save_pending = self.store.has_unsaved_changes
+                if not self.migration_blocked:
+                    self.todo_save_pending = self.store.has_unsaved_changes
                 return False
             self.store.save()
+        except MigrationMarkerError as exc:
+            self.legacy_file_blocked(exc)
+            return False
         except (OSError, ValueError):
             self.todo_save_pending = True
             self.refresh_tree()
@@ -2758,19 +2983,145 @@ class TodoTimerApp:
         self.accept_current_todo_file_as_baseline()
         return True
 
+    def sync_folder(self) -> None:
+        """Exchange files off the UI thread and replay into the still-open local list."""
+        store = self.store
+        if (not isinstance(store, SQLiteStore) or not store.backup_journal
+                or self.syncing_store is store or store.pending or self.config.pending_migration):
+            return
+        self.syncing_store = store
+
+        def finished(result):
+            if self.syncing_store is store:
+                self.syncing_store = None
+            if self.store is not store or self._closing:
+                return
+            try:
+                if isinstance(result, Exception):
+                    raise result
+                store.sync_error = ""
+                if result:
+                    waiting = store.receive_changes(result)
+                    if waiting:
+                        store.sync_error = "Waiting for earlier changes to reach this folder."
+                    self.last_stopped = self.deleted_task = None
+                    self.undo_button.grid_remove()
+                    self.refresh_tree()
+                    self.status_var.set("Folder changes received." if not waiting else store.sync_error)
+            except (OSError, ValueError, sqlite3.Error, KeyError, IndexError, TypeError,
+                    OverflowError, AttributeError, RecursionError) as exc:
+                store.sync_error = str(exc)
+                self.status_var.set(f"Saved locally. Folder sync paused: {exc}")
+            self.update_connection_status()
+
+        self.run_in_background(
+            lambda: exchange(store.path, store.sessions.library_id, store.backup_journal), finished,
+        )
+
+    def review_descriptions(self, tid: str | None = None) -> bool:
+        """Require an explicit choice before editing text with competing versions.
+
+        Args:
+            tid: Text task ID to review, or None for the status bar's full list.
+
+        Returns:
+            Whether the requested edit can proceed without losing a version.
+        """
+        store = self.store
+        if not isinstance(store, SQLiteStore) or (tid is not None and tid not in store.conflicts):
+            return True
+        for task, versions in list(store.conflicts.items()):
+            if tid is not None and task != tid:
+                continue
+            dialog = tk.Toplevel(self.root)
+            dialog.title("Review task descriptions")
+            dialog.transient(self.root)
+            ttk.Label(dialog, text="Edit these versions into one task description:").pack(
+                anchor="w", padx=12, pady=10)
+            editor = tk.Text(dialog, height=8, width=68, wrap="word")
+            editor.pack(fill="both", expand=True, padx=12)
+            editor.insert("1.0", "\n\n".join(versions))
+            answer = tk.StringVar(dialog)
+            buttons = ttk.Frame(dialog)
+            buttons.pack(anchor="e", padx=12, pady=10)
+            ttk.Button(buttons, text="Later", command=lambda: close_modal_dialog(dialog)).pack(side="left")
+
+            def save():
+                answer.set(editor.get("1.0", "end").strip())
+                close_modal_dialog(dialog)
+
+            ttk.Button(buttons, text="Save description", command=save).pack(side="left", padx=(8, 0))
+            activate_modal_dialog(dialog, self.root, focus_widget=editor, min_width=460)
+            self.root.wait_window(dialog)
+            if not answer.get() or self.store is not store:
+                break
+            try:
+                store.resolve_description(task, answer.get())
+            except (ValueError, sqlite3.Error) as exc:
+                messagebox.showerror(APP_TITLE, str(exc), parent=self.root)
+                break
+            self.refresh_tree(select_item_id=tid)
+        self.update_connection_status()
+        return self.store is store and (tid not in store.conflicts if tid is not None else not store.conflicts)
+
     def check_for_external_todo_changes_if_due(self) -> None:
-        """Periodically checks for todo.txt edits made outside the app."""
+        """Check active text edits or warn about edits to retired files without importing them."""
         if (
             self.store.path is None
+            or self.migration_blocked
             or self.external_todo_change_prompt_open
+            or self.checking_originals
             or datetime.now() < self.next_external_todo_check_at
-            or self.store.has_unsaved_changes
         ):
             return
 
         self.next_external_todo_check_at = (
             datetime.now() + timedelta(seconds=EXTERNAL_TODO_CHECK_SECONDS)
         )
+        if isinstance(self.store, SQLiteStore):
+            store = self.store
+            journal = store.backup_journal
+            self.sync_folder()
+            if not journal or not self.config.last_file:
+                return
+            paths = {"todo": self.config.last_file, "archive": self.config.archive_file}
+
+            def compare():
+                # Read only the configured originals, never a path supplied by a marker.
+                sources = json.loads((journal / "manifest.json").read_text(encoding="utf-8"))["sources"]
+                changes = []
+                for name, filename in paths.items():
+                    original = sources[name]
+                    if not filename or not original:
+                        continue
+                    path = Path(filename).absolute()
+                    if path != Path(original["path"]):
+                        continue
+                    if not path.is_file():
+                        changes.append(f"Unavailable: {path}")
+                    elif _file_digest(path) != original["sha256"]:
+                        changes.append(f"Changed: {path}")
+                return "\n".join(changes)
+
+            def finished(result):
+                self.checking_originals = False
+                if self.store is not store:
+                    return
+                if result:
+                    self.legacy_review = (
+                        f"{result}\n\nYour local list has not been changed. "
+                        "Compare the original files with your backup before adding missing work."
+                    )
+                    self.legacy_review_button.grid()
+                else:
+                    self.legacy_review = ""
+                    self.legacy_review_button.grid_remove()
+
+            self.checking_originals = True
+            self.run_in_background(compare, finished)
+            return
+        if self.legacy_file_blocked() or self.store.has_unsaved_changes:
+            return
         change = self.todo_shadow.detect_external_change(
             self.store.path, self.store.loaded_content
         )
@@ -2789,6 +3140,8 @@ class TodoTimerApp:
                 ),
                 parent=self.root,
             )
+            if self.legacy_file_blocked():
+                return
             if should_reload:
                 self.reload_external_change(change)
                 self.status_var.set("Reloaded todo.txt after external changes.")
@@ -2805,6 +3158,11 @@ class TodoTimerApp:
         now: datetime | None = None,
     ) -> bool:
         current = now or datetime.now()
+        if isinstance(self.store, SQLiteStore):
+            if self.store.day == current.date():
+                return False
+            self.store.reload()
+            return True
         today = current.date().isoformat()
         if self.config.worked_today_date == today:
             return False
@@ -2832,10 +3190,7 @@ class TodoTimerApp:
             return
         matches: dict[str, list[TodoItem]] = {}
         for item in self.store.items:
-            key = json.dumps(
-                [item.creation_date or "", item.description], separators=(",", ":")
-            )
-            matches.setdefault(key, []).append(item)
+            matches.setdefault(item.legacy_time_key, []).append(item)
         for old_key, items in matches.items():
             if len(items) == 1:
                 new_key = self.worked_today_task_signature(items[0])
@@ -2849,6 +3204,8 @@ class TodoTimerApp:
         now: datetime | None = None,
     ) -> int:
         current = now or datetime.now()
+        if isinstance(self.store, SQLiteStore):
+            return self.store.worked_today(item, current)
         self.roll_over_worked_today_if_date_changed(current)
         key = self.worked_today_task_signature(item)
         total = self.config.worked_today_seconds.get(key, 0)
@@ -2886,6 +3243,8 @@ class TodoTimerApp:
         item: TodoItem,
         now: datetime,
     ) -> None:
+        if isinstance(self.store, SQLiteStore):
+            return
         self.roll_over_worked_today_if_date_changed()
         key = self.worked_today_task_signature(item)
         started_at = parse_timestamp(
@@ -3166,7 +3525,10 @@ class TodoTimerApp:
     def install_update(self, result: UpdateCheckResult) -> None:
         """Switch or fast-forward to the confirmed commit, then restart the app."""
         try:
-            if self.store.has_unsaved_changes or self.quick_add_var.get().strip():
+            pending = self.store.has_unsaved_changes
+            if self.store.path and self.legacy_file_blocked():
+                pending = self.todo_save_pending
+            if pending or self.quick_add_var.get().strip():
                 raise RuntimeError("Finish your pending task edits before updating.")
             if self.report_running:
                 raise RuntimeError("Wait for the current report before updating.")
@@ -3217,7 +3579,7 @@ class TodoTimerApp:
         try:
             self.save_close_state()
             subprocess.Popen([sys.executable, str(script_path)], **restart_options)
-        except OSError as exc:
+        except (OSError, ValueError, sqlite3.Error) as exc:
             self.status_var.set("Updated, but restart failed.")
             messagebox.showerror(
                 APP_TITLE,
@@ -3234,13 +3596,13 @@ class TodoTimerApp:
             APP_TITLE,
             (
                 "TodoTimerTXT\n\n"
-                "A fresh Windows-friendly todo.txt app with built-in task timing.\n\n"
-                "Timer metadata is stored directly in each line using:\n"
+                "Task timing with a local SQLite database.\n\n"
+                "Imported todo.txt lines can include:\n"
                 "  spent:HH:MM:SS\n"
                 "  lastworked:YYYY-MM-DD-HH-MM-SS\n"
                 "  active:YYYY-MM-DD-HH-MM-SS\n\n"
                 "Shortcuts:\n"
-                f"  {shortcut_label('open_file')} open file\n"
+                f"  {shortcut_label('open_file')} open local list\n"
                 f"  {shortcut_label('edit_task')} edit\n"
                 f"  {shortcut_label('increase_priority')} / "
                 f"{shortcut_label('decrease_priority')} change priority\n"
@@ -3254,25 +3616,338 @@ class TodoTimerApp:
             parent=self.root,
         )
 
-    def choose_file(self) -> None:
-        path = self.ask_existing_text_file("Open todo.txt", "todo.txt")
-        if path:
-            self.open_file(path)
+    @staticmethod
+    def local_list_folder() -> Path:
+        """Return the user's local data directory for lists, outside roaming settings."""
+        if sys.platform == "win32":
+            data = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+        elif sys.platform == "darwin":
+            data = Path.home() / "Library" / "Application Support"
+        else:
+            data = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
+        return data / APP_TITLE / "lists"
 
-    def create_new_file(self) -> None:
-        path = self.ask_save_text_file("Create new todo.txt", "todo.txt")
-        if path:
-            self.open_file(path)
+    def upgrade_text_list(self, source: Path | None = None) -> None:
+        """Confirm a one-way upgrade without opening the text list for edits.
 
-    def choose_archive_file(self) -> None:
-        path = self.ask_existing_text_file("Open archive.txt", "archive.txt")
-        if path:
-            self.set_archive_file(path)
+        Args:
+            source: Saved task file at startup or retry. The File menu omits
+                this argument to import a selected file into a separate list.
+        """
+        if self.config.pending_migration:
+            self.status_var.set("Use File > Reload to finish the current upgrade.")
+            return
+        if self.store.running_items() or self.quick_add_var.get().strip():
+            self.status_var.set("Stop the timer and finish your draft before importing.")
+            return
+        if source is None:
+            selected = filedialog.askopenfilename(
+                title="Import todo.txt", filetypes=self.text_filetypes("todo.txt"), parent=self.root,
+            )
+            if not selected or not self.confirm_pending_edits():
+                return
+            source = Path(selected)
+        source = source.absolute()
+        saved_list = source == self.config.text_list_to_upgrade
+        settings = self.config if saved_list else replace(
+            self.config, last_file=str(source), archive_file="", last_closed_at="",
+            worked_today_date="", worked_today_seconds={}, worked_today_active_started_at={},
+        )
+        archive = Path(settings.archive_file) if settings.archive_file else None
+        files = (source, archive) if archive else (source,)
+        try:
+            for original in files:
+                check_import_source(original)
+            fingerprints = {original: _file_digest(original) for original in files}
+            notice = ""
+            if self.todo_shadow.detect_external_change(source):
+                notice = (f"{source.name} has changed since it was last opened. "
+                          "Check that this is the latest copy.\n\n")
+            names = " and ".join(original.name for original in files)
+            if not messagebox.askokcancel(
+                "Upgrade task list",
+                "TodoTimerTXT will upgrade your database from text to SQLite.\n\n"
+                f"{notice}{names} will stay unchanged. Your live list stays on this computer.\n\n"
+                f"Backups and sync files will be saved beside {source.name}. Only use a trusted "
+                "folder. Anyone with access can read your list or change it on synced computers. "
+                "If another computer already upgraded, wait for the folder to sync first.",
+                parent=self.root,
+            ):
+                if saved_list:
+                    self.status_var.set("Upgrade canceled. Use File > Reload to try again.")
+                return
+            stamp = datetime.now().strftime("%Y_%m_%d_%H_%M_%S")
+            path = self.local_list_folder() / f"tasks_{uuid.uuid4().hex[:8]}_{stamp}.sqlite3"
+            self.status_var.set("Backing up and checking your task list...")
+            self.root.update_idletasks()
+            staged = stage_upgrade(source, path, archive_path=archive,
+                                   as_of=datetime.now().astimezone(), config=settings,
+                                   confirmed_files=fingerprints)
+            proof = json.loads((staged.parent / "verified.json").read_text(encoding="utf-8"))
+            # Only switch away from the current list once the import has verified.
+            self.back_up_local_list(final=True)
+            pending = replace(settings, sqlite_file=str(path), sqlite_library_id="",
+                              pending_migration=proof["attempt"])
+            self.config_store.save(pending)
+        except MigrationMarkerError as exc:
+            try:
+                if exc.path != source:
+                    raise TodoFormatError("Check the original task and archive files.")
+                self.join_upgraded_list(source, settings)
+            except (ValueError, OSError, sqlite3.Error, KeyError, TypeError) as error:
+                self.status_var.set("List protected. Check the folder and reload.")
+                messagebox.showwarning(APP_TITLE, f"{exc}\n\n{error}", parent=self.root)
+            return
+        except (OSError, ValueError, sqlite3.Error, KeyError, TypeError) as exc:
+            retry = "Reload" if saved_list else "Import todo.txt"
+            detail = f"Your files are unchanged. Fix the problem and use File > {retry} to retry."
+            self.status_var.set(detail)
+            messagebox.showerror(APP_TITLE, f"Could not upgrade your task list.\n\n{exc}\n\n{detail}",
+                                 parent=self.root)
+            return
 
-    def create_new_archive_file(self) -> None:
-        path = self.ask_save_text_file("Create new archive.txt", "archive.txt")
-        if path:
-            self.set_archive_file(path)
+        self.config = pending
+        self.store = TodoStore()
+        self.path_var.set(str(path))
+        self.archive_path_var.set("")
+        self.open_sqlite(path)
+
+    def join_upgraded_list(self, source: Path, settings: AppConfig) -> None:
+        """Offer a verified backup when this computer sees an existing marker.
+
+        Args:
+            source: Absolute path of the protected text list.
+            settings: This computer's source and archive paths and UI choices.
+        """
+        marker = read_marker(source)
+        if isinstance(self.store, SQLiteStore) and self.store.sessions.library_id == marker["library_id"]:
+            self.status_var.set("This list is already open on this computer.")
+            return
+        try:
+            backup = find_backup(source)
+            detail = ""
+        except TodoFormatError as exc:
+            backup, detail = None, str(exc)
+        self.status_var.set("List already upgraded. Use File > Reload after the folder syncs.")
+        dialog = JoinListDialog(self.root, backup, detail)
+        self.root.wait_window(dialog)
+        if not dialog.result:
+            return
+        if dialog.result == "choose":
+            selected = filedialog.askopenfilename(
+                title="Choose a backup of this list", initialdir=str(source.parent),
+                filetypes=[("TodoTimerTXT backup", "*.sqlite3")], parent=self.root,
+            )
+            if not selected:
+                return
+            backup = find_backup(source, Path(selected))
+        stamp = datetime.now().strftime("%Y_%m_%d_%H_%M_%S")
+        destination = self.local_list_folder() / f"joined_{uuid.uuid4().hex[:8]}_{stamp}.sqlite3"
+        join_list(source, backup, destination, settings.archive_file)
+        self.open_sqlite(destination, settings=settings)
+        if self.store.path == destination:
+            self.status_var.set("List restored on this computer. Folder sync enabled.")
+            self.sync_folder()
+
+    def back_up_local_list(self, *, final: bool = False) -> Path | None:
+        """Report snapshot failures separately from saving the user's local work.
+
+        Args:
+            final: Save outstanding changes before a list switch, exit or restart.
+
+        Returns:
+            The new backup path, or None if skipped or unsuccessful.
+        """
+        if not isinstance(self.store, SQLiteStore):
+            return
+        sync_failure = ""
+        if final and self.store.backup_journal:
+            try:
+                exchange(self.store.path, self.store.sessions.library_id,
+                         self.store.backup_journal, send_only=True)
+            except (OSError, ValueError, sqlite3.Error, KeyError, TypeError) as exc:
+                sync_failure = self.store.sync_error = str(exc)
+        try:
+            retrying = self.store.backup_error
+            backup = self.store.back_up_changes(datetime.now(), final=final)
+            if sync_failure:
+                messagebox.showwarning(APP_TITLE, "Changes saved locally. Folder sync will retry "
+                                       f"when this list reopens.\n\n{sync_failure}", parent=self.root)
+            if retrying and not self.store.backup_error:
+                self.status_var.set("Automatic backup succeeded.")
+            return backup
+        except (OSError, ValueError, sqlite3.Error, KeyError, TypeError) as exc:
+            self.store.backup_error = str(exc)
+            self.status_var.set("Saved locally. Automatic backup failed. Use File > Back up local list.")
+            if final:
+                messagebox.showwarning(
+                    APP_TITLE, "Your work is saved on this computer, but the automatic backup "
+                    f"failed. Check the original list's folder.\n\n{exc}", parent=self.root,
+                )
+
+    def choose_sqlite(self, action: str) -> None:
+        """Select or back up a local list outside the guided upgrade flow.
+
+        Args:
+            action: File menu command: new, open, restore or backup.
+        """
+        if self.config.pending_migration:
+            if action not in ("open", "restore"):
+                self.status_var.set("Finish upgrading with File > Reload, or open a restored list.")
+                return
+            if not messagebox.askyesno(
+                APP_TITLE, "Leave the unfinished upgrade and open a different list?\n\n"
+                "Your original files and backups will be kept.",
+                default=messagebox.NO, parent=self.root,
+            ):
+                return
+        if action == "backup":
+            folder = filedialog.askdirectory(title="Back up local list", parent=self.root)
+            if folder:
+                try:
+                    stamp = datetime.now().strftime("%Y_%m_%d_%H_%M_%S")
+                    path = Path(folder) / f"{self.store.path.stem}_backup_{stamp}.sqlite3"
+                    copy_database(self.store.path, path, sync_snapshot=bool(self.store.backup_journal))
+                    self.status_var.set(f"Backup saved to {path}")
+                except (OSError, ValueError, sqlite3.Error) as exc:
+                    messagebox.showerror(APP_TITLE, f"Could not back up list.\n{exc}", parent=self.root)
+            return
+        if self.store.running_items() and not (
+            isinstance(self.store, SQLiteStore) and self.store.pending
+        ):
+            messagebox.showwarning(APP_TITLE, "Stop the current timer before switching lists.",
+                                   parent=self.root)
+            return
+        folder = self.local_list_folder()
+        options = {
+            "parent": self.root, "filetypes": [("TodoTimerTXT list", "*.sqlite3 *.db")],
+            "initialdir": str(folder if folder.is_dir() else self.config_store.path.parent),
+        }
+        if action in ("open", "restore"):
+            title = "Select a backup to restore" if action == "restore" else "Open local list"
+            path = filedialog.askopenfilename(title=title, **options)
+        else:
+            path = filedialog.asksaveasfilename(
+                title="Create a local list outside Dropbox",
+                defaultextension=".sqlite3", initialfile="todotimer.sqlite3",
+                confirmoverwrite=False, **options,
+            )
+        if not path or not self.confirm_pending_edits():
+            return
+        if action == "restore":
+            if not messagebox.askyesno(
+                APP_TITLE, f"Restore {Path(path).name} to a new local list?\n\n"
+                "The backup and your current list will be kept. The restored copy "
+                "will not include work recorded after the backup.",
+                default=messagebox.NO, parent=self.root,
+            ):
+                return
+            stamp = datetime.now().strftime("%Y_%m_%d_%H_%M_%S")
+            destination = folder / f"restored_{uuid.uuid4().hex[:8]}_{stamp}.sqlite3"
+            try:
+                copy_database(Path(path), destination, restore=True,
+                              expected_id=self.config.sqlite_library_id)
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                messagebox.showerror(APP_TITLE, f"Could not restore this backup.\n{exc}", parent=self.root)
+                return
+            self.open_sqlite(destination)
+            return
+        self.open_sqlite(Path(path), action=action)
+
+    def open_sqlite(self, path: Path, *, action: str = "open", startup: bool = False,
+                    settings: AppConfig | None = None) -> None:
+        """Activate a verified database without falling back to the previous text list.
+
+        Args:
+            path: Local desktop library path.
+            action: Open an existing library or create a new one.
+            startup: Require the remembered identity and defer recovery until Tk is visible.
+            settings: Locally selected paths for a newly joined list.
+        """
+        path = path.absolute()
+        same = str(path) == self.config.sqlite_file
+        try:
+            if re.search(r"_backup_(?:[0-9a-f]+_)*\d{4}(?:_\d\d){5}\.sqlite3$", path.name, re.I):
+                raise TodoFormatError("This is a backup. Import the original todo.txt to sync "
+                                      "or use File > Restore a backup for a separate copy.")
+            if action == "new" and same:
+                raise TodoFormatError("Choose a new name or restore the missing list from backup.")
+            resuming = same and bool(self.config.pending_migration)
+            if resuming:
+                promote_upgrade(path, expected_attempt=self.config.pending_migration)
+            library = open_library(
+                path, create=action == "new", desktop=True,
+                expected_id=self.config.sqlite_library_id if same else "",
+            )
+            updated = replace(
+                settings or self.config, sqlite_file=str(path), sqlite_library_id=library.sessions.library_id,
+                pending_migration="",
+            )
+            if resuming:
+                mark_converted_list(path)
+                # Persist the selected library before announcing success. Keep
+                # the attempt ID until the user has seen the backup location.
+                if not self.config.sqlite_library_id:
+                    selected = replace(self.config, sqlite_library_id=library.sessions.library_id)
+                    self.config_store.save(selected)
+                    self.config = selected
+                try:
+                    backup = library.back_up_changes(datetime.now(), initial=True)
+                except (OSError, ValueError, sqlite3.Error, KeyError, TypeError) as exc:
+                    library.backup_error = str(exc)
+                    messagebox.showwarning(
+                        "Backup needed",
+                        "Your database has been upgraded to SQLite, but the automatic backup "
+                        "failed. Use File > Back up local list to save a copy.\n\n"
+                        f"Original text backups:\n{library.backup_journal}\n\n{exc}",
+                        parent=self.root,
+                    )
+                else:
+                    messagebox.showinfo(
+                        "Upgrade complete",
+                        f"Your database has been upgraded to SQLite.\n\nBackup saved to:\n{backup}",
+                        parent=self.root,
+                    )
+            if not same:
+                self.back_up_local_list(final=True)
+            if not startup or resuming:
+                self.config_store.save(updated)
+            self.config = updated
+            self.store = library
+            self.legacy_review = ""
+            self.legacy_review_button.grid_remove()
+            self.next_external_todo_check_at = datetime.min
+            self.last_stopped = self.deleted_task = self.hidden_addition = None
+            self.undo_button.grid_remove()
+            self.check_in_prompt_buckets.clear()
+            self.todo_save_pending = self.migration_blocked = False
+            self.path_var.set(str(path))
+            self.archive_path_var.set("")
+            self.refresh_tree()
+            self.status_var.set(
+                "Upgrade complete. Your live list is on this computer. Your original files were kept."
+                if resuming else "Local list opened."
+            )
+            if not resuming:
+                self.back_up_local_list()
+            self.update_connection_status()
+            if not startup:
+                self.recover_sqlite_timer()
+        except (OSError, ValueError, sqlite3.Error, KeyError, TypeError) as exc:
+            if self.config.pending_migration:
+                self.refresh_tree()
+                self.update_connection_status()
+                detail = ("Upgrade paused. Keep the original files and backups. "
+                          "Use File > Reload to retry or open a restored local list.")
+            elif startup:
+                detail = "Open the correct local list or a restored copy. Text files were not reopened."
+            else:
+                detail = "Your current list was not replaced."
+            self.status_var.set(detail)
+            heading = ("Could not finish upgrading your task list."
+                       if self.config.pending_migration
+                       else "Could not open the local list.")
+            messagebox.showerror(APP_TITLE, f"{heading}\n\n{detail}\n\n{exc}", parent=self.root)
 
     @staticmethod
     def text_filetypes(preferred_name: str | None = None) -> list[tuple[str, str]]:
@@ -3281,12 +3956,6 @@ class TodoTimerApp:
             filetypes.append((f"{preferred_name} files", "*.txt"))
         filetypes.extend([("Text files", "*.txt"), ("All files", "*.*")])
         return filetypes
-
-    def ask_existing_text_file(self, title: str, preferred_name: str) -> str:
-        return filedialog.askopenfilename(
-            title=title,
-            filetypes=self.text_filetypes(preferred_name),
-        )
 
     def ask_save_text_file(
         self,
@@ -3303,7 +3972,11 @@ class TodoTimerApp:
         )
         if not path:
             return ""
+        # The archive chooser may have stayed open while the list migrated.
+        if allow_existing and self.store.path:
+            check_legacy_file(self.store.path)
         try:
+            check_legacy_file(Path(path))
             Path(path).touch(exist_ok=False)
         except FileExistsError:
             if not allow_existing:
@@ -3319,6 +3992,11 @@ class TodoTimerApp:
         return path
 
     def set_archive_file(self, path: str) -> None:
+        try:
+            check_legacy_file(Path(path))
+        except MigrationMarkerError as exc:
+            messagebox.showwarning(APP_TITLE, str(exc), parent=self.root)
+            return
         archive_path = str(Path(path))
         self.archive_path_var.set(archive_path)
         self.config.archive_file = archive_path
@@ -3336,19 +4014,58 @@ class TodoTimerApp:
         self.status_var.set(f"Archive file set to {archive_path}")
 
     def open_file(self, path: str) -> None:
-        if not self.confirm_pending_edits():
+        if self.config.pending_migration:
+            self.status_var.set("Finish upgrading with File > Reload before switching.")
+            return
+        if isinstance(self.store, SQLiteStore) and self.store.running_items():
+            messagebox.showwarning(APP_TITLE, "Stop the timer before opening another list.",
+                                   parent=self.root)
+            return
+        if self.config.sqlite_file and Path(path).resolve() == Path(self.config.sqlite_file).resolve():
+            messagebox.showwarning(APP_TITLE, "Use File > Open local list for this file.", parent=self.root)
             return
         try:
+            check_legacy_file(Path(path))
+            if not self.confirm_pending_edits():
+                return
             external_change = self.todo_shadow.detect_external_change(path)
+            leaving_local_list = self.config.sqlite_file or self.config.sqlite_library_id
+            target = TodoStore() if leaving_local_list else self.store
             if external_change is None:
-                self.store.load(path)
+                target.load(path)
             else:
-                self.store.load_content(
+                target.load_content(
                     external_change.todo_path, external_change.disk_content
                 )
+            if leaving_local_list:
+                self.back_up_local_list(final=True)
+                previous = Path(self.config.last_file)
+                same_list = previous.resolve() == Path(path).resolve()
+                updated = replace(
+                    self.config, sqlite_file="", sqlite_library_id="", last_file=str(path),
+                    archive_file=self.config.archive_file if same_list else "",
+                    last_closed_at=self.config.last_closed_at if same_list else "",
+                )
+                self.config_store.save(updated)
+                self.store = target
+                self.config = updated
+                self.archive_path_var.set(self.config.archive_file)
+                self.last_stopped = self.deleted_task = self.hidden_addition = None
+        except MigrationMarkerError as exc:
+            if self.store.path == Path(path) or (
+                self.store.path is None and path == self.config.last_file.strip()
+            ):
+                self.path_var.set(path)
+                self.legacy_file_blocked(exc)
+            else:
+                messagebox.showwarning(APP_TITLE, str(exc), parent=self.root)
+            return
         except (OSError, ValueError) as exc:
             messagebox.showerror(APP_TITLE, f"Could not open {path}.\n{exc}", parent=self.root)
             return
+        self.migration_blocked = False
+        self.legacy_review = ""
+        self.legacy_review_button.grid_remove()
         self.restore_daily_timers()
         self.path_var.set(str(Path(path)))
         self.config.last_file = str(Path(path))
@@ -3403,78 +4120,64 @@ class TodoTimerApp:
             )
             starts[key] = format_timestamp(start)
 
-    def recover_left_running_timer(self) -> None:
-        if self.store.path is None:
+    def recover_sqlite_timer(self) -> None:
+        """Resolve the persisted idle, import or close decision for this library once."""
+        event = self.store.pending
+        if not event or self.config.pending_migration:
             return
-
+        item = self.store.get_by_id(event.tid)
+        cutoff = event.cutoff.astimezone().replace(tzinfo=None)
+        self.idle_dialog_open = True
         try:
-            closed_at = parse_timestamp(self.config.last_closed_at.strip())
-        except TodoFormatError:
-            self.clear_last_closed_at()
-            return
-        if closed_at is None:
-            return
-
-        running = self.store.running_items()
-        if not running:
-            self.clear_last_closed_at()
-            return
-
-        item = running[0]
-        if item.timer_started_at is None or closed_at < item.timer_started_at:
-            self.clear_last_closed_at()
-            return
-
-        opened_at = datetime.now()
-        if closed_at > opened_at:
-            closed_at = opened_at
-
-        dialog = RunningTimerRecoveryDialog(
-            self.root,
-            item,
-            closed_at,
-            opened_at,
-        )
-        self.root.wait_window(dialog)
-
-        try:
-            if dialog.result == "stop_at_close":
-                self.config.worked_today_active_started_at.pop(
-                    self.worked_today_task_signature(item), None
-                )
-                self.store.stop_timer(item.id, now=closed_at)
-                if not self.save_todo_file():
-                    return
-                self.refresh_tree(select_item_id=item.id)
-                self.status_var.set(
-                    "Timer was stopped at the previous app close time."
-                )
+            if event.kind == "idle":
+                dialog = IdleTimerDialog(self.root, IdleTimerEvent(
+                    item.id, item.description, datetime.now(), cutoff, item.total_elapsed_seconds(cutoff),
+                ))
+                self.root.wait_window(dialog)
+                choice = dialog.result
+            elif event.kind == "close":
+                dialog = RunningTimerRecoveryDialog(self.root, item, cutoff, datetime.now())
+                self.root.wait_window(dialog)
+                choice = dialog.result
             else:
-                self.status_var.set("Timer left running from previous session.")
-            self.clear_last_closed_at()
-        except Exception as exc:
-            messagebox.showerror(
-                APP_TITLE,
-                f"Could not recover the running timer:\n{exc}",
-                parent=self.root,
-            )
-
-    def clear_last_closed_at(self) -> None:
-        self.config.last_closed_at = ""
-        try:
-            self.config_store.save(self.config)
-        except OSError as exc:
-            self.status_var.set(f"Could not save settings. {exc}")
+                keep = messagebox.askyesno(
+                    APP_TITLE, f"Keep the timer running for {item.description}?\n\n"
+                    f"No stops it at {cutoff:%Y-%m-%d %H:%M:%S}, when the list was upgraded.",
+                    parent=self.root,
+                )
+                choice = "continue" if keep else "stop_at_import"
+            self.store.sessions.resolve(event.id, choice, datetime.now().astimezone())
+            self.store.reload()
+            self.refresh_tree(select_item_id=item.id)
+            self.status_var.set("Timer running." if item.timer_started_at else "Timer stopped.")
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            messagebox.showerror(APP_TITLE, f"Timer recovery failed. Use File > Reload to retry.\n{exc}",
+                                 parent=self.root)
+        finally:
+            self.idle_dialog_open = False
+            self._record_app_activity()
 
     def reload_file(self) -> None:
-        if not self.store.path:
-            self.choose_file()
-            return
-        self.open_file(str(self.store.path))
+        if self.config.sqlite_file:
+            self.open_sqlite(Path(self.config.sqlite_file))
+        elif source := self.config.text_list_to_upgrade:
+            self.upgrade_text_list(source)
+        else:
+            self.choose_sqlite("open")
 
     def save_file(self) -> None:
+        if self.config.sqlite_file and not isinstance(self.store, SQLiteStore):
+            self.status_var.set("Open a local list or use File > Reload to retry.")
+            return
+        if isinstance(self.store, SQLiteStore):
+            self.save_current_config()
+            self.status_var.set("Task changes are saved automatically on this computer.")
+            return
+        if self.migration_blocked and self.store.path:
+            self.save_recovery_copy()
+            return
         if not self.store.path:
-            self.choose_file()
+            self.choose_sqlite("open")
             return
         try:
             if not self.save_todo_file():
@@ -3490,6 +4193,8 @@ class TodoTimerApp:
 
     def archive_completed_tasks(self) -> None:
         try:
+            if self.legacy_file_blocked():
+                return
             self.ensure_file_loaded()
             completed_keys = [
                 self.worked_today_task_signature(item)
@@ -3502,7 +4207,17 @@ class TodoTimerApp:
                     parent=self.root,
                 )
                 return
+            if isinstance(self.store, SQLiteStore):
+                if messagebox.askyesno(
+                    APP_TITLE, f"Archive {len(completed_keys)} completed task(s) in this list?",
+                    parent=self.root,
+                ):
+                    count = self.store.archive_completed()
+                    self.refresh_tree()
+                    self.status_var.set(f"Archived {count} completed task(s) in this list.")
+                return
             archive_path = self.ensure_archive_file_loaded()
+            check_legacy_file(Path(archive_path))
             if not messagebox.askyesno(
                 APP_TITLE,
                 (
@@ -3525,6 +4240,11 @@ class TodoTimerApp:
             self.status_var.set(
                 f"Archived {archived_count} completed task(s) to {archive_path}"
             )
+        except MigrationMarkerError as exc:
+            if exc.path == self.store.path:
+                self.legacy_file_blocked(exc)
+            else:
+                messagebox.showwarning(APP_TITLE, str(exc), parent=self.root)
         except Exception as exc:
             messagebox.showerror(
                 APP_TITLE,
@@ -3550,6 +4270,9 @@ class TodoTimerApp:
             )
 
     def generate_report(self) -> None:
+        if not isinstance(self.store, SQLiteStore) or self.store.pending:
+            self.status_var.set("Open the local list and resolve any pending timer before reporting.")
+            return
         if self.report_running:
             self.status_var.set("A report is already being generated.")
             return
@@ -3560,27 +4283,6 @@ class TodoTimerApp:
             if not api_key:
                 return
 
-        archive_path = self.archive_path_var.get().strip()
-        if not archive_path:
-            messagebox.showinfo(
-                APP_TITLE,
-                "Choose or create an archive.txt file before generating a report.",
-                parent=self.root,
-            )
-            try:
-                archive_path = self.ensure_archive_file_loaded()
-            except Exception:
-                return
-        archive_file = Path(archive_path)
-        if not archive_file.exists():
-            messagebox.showerror(
-                APP_TITLE,
-                f"Archive file does not exist:\n{archive_file}",
-                parent=self.root,
-            )
-            self.update_connection_status()
-            return
-
         dialog = ReportDateDialog(self.root)
         self.root.wait_window(dialog)
         if not dialog.result:
@@ -3588,18 +4290,20 @@ class TodoTimerApp:
         start_date, end_date = dialog.result
 
         try:
-            tasks = report_tasks_in_range(self.store, archive_file, start_date, end_date)
+            tasks = report_tasks_in_range(
+                self.store, None, start_date, end_date, archived=self.store.archived_items(),
+            )
             if not tasks:
                 messagebox.showinfo(
                     APP_TITLE,
                     (
-                        "No archived or active todo.txt tasks were found between "
+                        "No archived or active tasks were found between "
                         f"{start_date} and {end_date}."
                     ),
                     parent=self.root,
                 )
                 return
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, sqlite3.Error) as exc:
             messagebox.showerror(APP_TITLE, f"Could not read tasks.\n{exc}", parent=self.root)
             return
 
@@ -3623,7 +4327,7 @@ class TodoTimerApp:
 
     def quick_add(self, *, start: bool = False) -> None:
         text = self.quick_add_var.get().strip()
-        if not text:
+        if not text or self.legacy_file_blocked():
             return
         try:
             self.ensure_file_loaded()
@@ -3633,12 +4337,16 @@ class TodoTimerApp:
             self.store.add_item(item)
             if not item.creation_date and not item.completed:
                 item.creation_date = self.today_string()
-            if item.timer_started_at:
+            timer_action = {}
+            if isinstance(self.store, SQLiteStore):
+                if start:
+                    timer_action["start_tid"] = item.id
+            elif item.timer_started_at:
                 self.restore_daily_timers()
             elif start:
                 self.start_task_timer(item, datetime.now())
             try:
-                if not self.save_todo_file():
+                if not self.save_todo_file(**timer_action):
                     return
             finally:
                 # Keep the draft only if a reload actually discarded the addition.
@@ -3683,21 +4391,14 @@ class TodoTimerApp:
 
     def edit_selected(self) -> None:
         item = self.selected_item()
-        if item is None:
+        if item is None or self.legacy_file_blocked() or not self.review_descriptions(item.id):
             return
-        dialog = TaskDialog(self.root, "Edit task", item=item)
+        dialog = TaskDialog(self.root, "Edit task", item=item, local_list=isinstance(self.store, SQLiteStore))
         self.root.wait_window(dialog)
         if not dialog.result:
             return
         try:
-            self.store.update_item(
-                item.id,
-                description=dialog.result["description"],
-                priority=dialog.result.get("priority") or None,
-                creation_date=dialog.result.get("creation_date") or None,
-                completed=bool(dialog.result.get("completed")),
-                completion_date=dialog.result.get("completion_date") or None,
-            )
+            self.store.update_item(item.id, **dialog.result)
             if item.completed:
                 if item.timer_started_at is not None:
                     now = datetime.now()
@@ -3720,7 +4421,7 @@ class TodoTimerApp:
 
     def append_note_selected(self) -> None:
         item = self.selected_item()
-        if item is None:
+        if item is None or self.legacy_file_blocked() or not self.review_descriptions(item.id):
             return
         dialog = QuickNoteDialog(self.root, item)
         self.root.wait_window(dialog)
@@ -3747,7 +4448,7 @@ class TodoTimerApp:
 
     def toggle_complete_selected(self) -> None:
         item = self.selected_item()
-        if item is None:
+        if item is None or self.legacy_file_blocked():
             return
         try:
             if item.timer_started_at is not None:
@@ -3770,21 +4471,22 @@ class TodoTimerApp:
 
     def delete_selected(self) -> None:
         item = self.selected_item()
-        if item is None:
+        if item is None or self.legacy_file_blocked():
             return
         if not messagebox.askyesno(
             APP_TITLE,
             f"Delete this task?\n\n{item.description}",
             parent=self.root,
-        ):
+        ) or self.legacy_file_blocked():
             return
         try:
             now = datetime.now()
             daily_seconds = self.current_worked_today_seconds(item, now)
             position = self.store.items.index(item)
-            signature = self.worked_today_task_signature(item)
-            self.config.worked_today_seconds.pop(signature, None)
-            self.config.worked_today_active_started_at.pop(signature, None)
+            if not isinstance(self.store, SQLiteStore):
+                signature = self.worked_today_task_signature(item)
+                self.config.worked_today_seconds.pop(signature, None)
+                self.config.worked_today_active_started_at.pop(signature, None)
             self.store.delete_item(item.id)
             if not self.save_todo_file():
                 return
@@ -3801,7 +4503,7 @@ class TodoTimerApp:
 
     def undo_delete(self) -> None:
         deleted = self.deleted_task
-        if deleted is None:
+        if deleted is None or self.legacy_file_blocked():
             return
         item = deleted.item
         if any(task.id == item.id for task in self.store.items):
@@ -3814,9 +4516,9 @@ class TodoTimerApp:
             for index, task in enumerate(self.store.items):
                 task.line_index = index
             now = datetime.now()
-            if now.date() == deleted.day:
+            if now.date() == deleted.day and not isinstance(self.store, SQLiteStore):
                 self.set_worked_today_total(item, deleted.worked_today, now)
-            if not self.save_todo_file():
+            if not self.save_todo_file(restore_tid=item.id):
                 return
             self.reveal_task(item)
             self.status_var.set("Task restored.")
@@ -3861,6 +4563,8 @@ class TodoTimerApp:
             self.toggle_task_timer(item)
 
     def toggle_task_timer(self, item: TodoItem, *, keep_selection: bool = False) -> None:
+        if self.legacy_file_blocked():
+            return
         try:
             self.ensure_file_loaded()
             if item.completed and item.timer_started_at is None:
@@ -3871,6 +4575,14 @@ class TodoTimerApp:
                 )
                 return
             now = datetime.now()
+            if isinstance(self.store, SQLiteStore):
+                stopping = item.timer_started_at is not None
+                if self.save_todo_file(start_tid=None if stopping else item.id, stop=stopping, now=now):
+                    self.last_stopped = item if stopping else None
+                    self.check_in_prompt_buckets.pop(item.id, None)
+                    self.refresh_tree(select_item_id=None if keep_selection else item.id)
+                    self.status_var.set("Timer stopped." if stopping else "Timer started.")
+                return
             if item.timer_started_at is None:
                 switched = self.start_task_timer(item, now)
                 message = "Switched timers." if switched else "Timer started."
@@ -3891,11 +4603,11 @@ class TodoTimerApp:
 
     def adjust_time_selected(self) -> None:
         item = self.selected_item()
-        if item is None:
+        if item is None or self.legacy_file_blocked():
             return
         dialog = AdjustTimeDialog(self.root, item)
         self.root.wait_window(dialog)
-        if dialog.result_minutes is None:
+        if dialog.result_minutes is None or self.legacy_file_blocked():
             return
         delta_seconds = dialog.result_minutes * 60
         try:
@@ -3905,6 +4617,13 @@ class TodoTimerApp:
             current_worked_today = self.current_worked_today_seconds(item, now)
             new_total = max(0, current_total + delta_seconds)
             actual_delta = new_total - current_total
+            if isinstance(self.store, SQLiteStore):
+                if actual_delta:
+                    self.store.sessions.adjust(item.id, actual_delta, "Manual adjustment", now.astimezone())
+                    self.store.reload()
+                    self.refresh_tree(select_item_id=item.id)
+                self.status_var.set(f"Adjusted tracked time to {format_duration(new_total)}.")
+                return
             new_worked_today = max(0, current_worked_today + actual_delta)
             item.set_todo_tid_if_missing()
             # Keep prior work separate from time available for reallocation.
@@ -3928,6 +4647,8 @@ class TodoTimerApp:
             )
 
     def reallocate_time_selected(self) -> None:
+        if self.legacy_file_blocked():
+            return
         try:
             self.ensure_file_loaded()
             running = [
@@ -3966,7 +4687,7 @@ class TodoTimerApp:
                 selected_destination_id=selected_destination.id if selected_destination else None,
             )
             self.root.wait_window(dialog)
-            if not dialog.result:
+            if not dialog.result or self.legacy_file_blocked():
                 return
 
             destination_item = dialog.result.destination
@@ -3975,16 +4696,18 @@ class TodoTimerApp:
                     destination_item.creation_date = self.today_string()
                 self.store.add_item(destination_item)
 
-            transferred = self.apply_timer_reallocation(
-                source_item,
-                destination_item,
-                dialog.result.seconds,
-                now=datetime.now(),
-            )
+            if isinstance(self.store, SQLiteStore):
+                transferred = dialog.result.seconds
+                if not self.save_todo_file(start_tid=destination_item.id, transfer_seconds=transferred):
+                    return
+            else:
+                transferred = self.apply_timer_reallocation(
+                    source_item, destination_item, dialog.result.seconds, now=datetime.now(),
+                )
+                if not self.save_todo_file():
+                    return
             self.check_in_prompt_buckets.pop(source_item.id, None)
             self.check_in_prompt_buckets.pop(destination_item.id, None)
-            if not self.save_todo_file():
-                return
             self.save_current_config()
             self.refresh_tree(select_item_id=destination_item.id)
             self.status_var.set(
@@ -4047,7 +4770,7 @@ class TodoTimerApp:
 
     def change_priority(self, direction: int | None) -> None:
         item = self.selected_item()
-        if item is None or item.completed:
+        if item is None or item.completed or self.legacy_file_blocked():
             return
         try:
             if direction is None:
@@ -4077,6 +4800,8 @@ class TodoTimerApp:
         self.status_var.set(f"Opened {url}")
 
     def open_status_file(self, path: str | Path, label: str) -> None:
+        if self.config.sqlite_file and label in ("todo.txt", "archive.txt"):
+            return
         if not path:
             messagebox.showinfo(
                 APP_TITLE,
@@ -4243,15 +4968,9 @@ class TodoTimerApp:
 
     def tree_column_from_event(self, event: tk.Event[ttk.Treeview]) -> str | None:
         column_id = event.widget.identify_column(event.x)
-        if not column_id.startswith("#"):
+        if not column_id or column_id == "#0":
             return None
-        try:
-            index = int(column_id[1:]) - 1
-        except ValueError:
-            return None
-        if index < 0 or index >= len(TREE_COLUMNS):
-            return None
-        return TREE_COLUMNS[index]
+        return event.widget.column(column_id, "id")
 
     def on_tree_button_release(self, event: tk.Event[ttk.Treeview]) -> None:
         if event.widget.identify_region(event.x, event.y) == "heading":
@@ -4276,9 +4995,14 @@ class TodoTimerApp:
         self.refresh_tree()
 
     def sort_items_for_tree(self, items: list[TodoItem]) -> list[TodoItem]:
+        """Apply the active heading sort, leaving undated rows last in either direction."""
         column = self.column_sort_column
         if not column or self.column_sort_direction not in COLUMN_SORT_DIRECTIONS:
             return items
+        if column == "due":
+            dated = [item for item in items if item.due_date]
+            dated.sort(key=lambda item: item.due_date, reverse=self.column_sort_direction == "desc")
+            return dated + [item for item in items if not item.due_date]
 
         now = datetime.now()
         keys = {
@@ -4323,6 +5047,7 @@ class TodoTimerApp:
         ]
         items = self.sort_items_for_tree(items)
         now = datetime.now()
+        today = now.date().isoformat()
         for item in items:
             tags: tuple[str, ...] = tuple(
                 tag
@@ -4338,6 +5063,12 @@ class TodoTimerApp:
                 last_worked = item.last_worked_at.strftime("%Y-%m-%d")
             else:
                 last_worked = "not started"
+            due = item.due_date or ""
+            if due and not item.completed:
+                if due < today:
+                    due = f"! {due}"
+                elif due == today:
+                    due = "Today"
             spent = format_duration(item.total_elapsed_seconds(now))
             worked_today_seconds = self.current_worked_today_seconds(
                 item,
@@ -4357,6 +5088,7 @@ class TodoTimerApp:
                     "x" if item.completed else "",
                     item.priority or "",
                     item.creation_date or "",
+                    due,
                     last_worked,
                     spent + (" ▶" if item.timer_started_at else ""),
                     worked_today,
@@ -4388,10 +5120,53 @@ class TodoTimerApp:
         self.config_status_label.configure(
             foreground="#526270" if config_ok else "#8a6d00"
         )
-
+        library = isinstance(self.store, SQLiteStore)
+        sqlite_mode = bool(self.config.sqlite_file) or self.store.path is None
+        linked = library and bool(self.store.backup_journal)
+        mode = (sqlite_mode, library, linked)
+        if linked and self.store.conflicts:
+            self.conflict_button.grid()
+        else:
+            self.conflict_button.grid_remove()
+        if mode != self.storage_menu_state:
+            self.storage_menu_state = mode
+            self.tree.configure(displaycolumns=TREE_COLUMNS if sqlite_mode else TEXT_COLUMNS)
+            self.file_menu.entryconfigure("Back up local list...", state="normal" if library else "disabled")
+            self.file_menu.entryconfigure("Sync now", state="normal" if linked else "disabled")
+            self.todo_status_label.configure(cursor="" if sqlite_mode else "hand2")
+            if sqlite_mode:
+                self.archive_status_label.grid_remove()
+            else:
+                self.archive_status_label.grid()
+        if sqlite_mode:
+            if not self.config.sqlite_file:
+                label = "List protected" if self.migration_blocked else "No list open"
+                self.todo_status_var.set(label)
+                self.todo_status_tooltip.set_text(self.status_var.get())
+                self.todo_status_label.configure(foreground="#8a6d00")
+                return
+            path = Path(self.config.sqlite_file)
+            ready = library and path.is_file() and not self.config.pending_migration
+            if ready and self.store.backup_error:
+                self.todo_status_var.set("! Local list: backup failed")
+                self.todo_status_tooltip.set_text(f"{path}\nBackup failed: {self.store.backup_error}")
+                self.todo_status_label.configure(foreground="#8a6d00")
+            elif ready and self.store.sync_error:
+                self.todo_status_var.set("! Local list: sync paused")
+                self.todo_status_tooltip.set_text(f"{path}\n{self.store.sync_error}")
+                self.todo_status_label.configure(foreground="#8a6d00")
+            else:
+                label = "✓ Local list | Folder sync" if linked else "✓ Local list"
+                self.todo_status_var.set(label if ready else "! Local list unavailable")
+                self.todo_status_tooltip.set_text(str(path))
+                self.todo_status_label.configure(foreground="#526270" if ready else "#8a6d00")
+            return
         todo_path = self.path_var.get().strip()
         todo_ok = bool(todo_path) and Path(todo_path).exists()
         todo_name = Path(todo_path).name if todo_path else "not loaded"
+        if self.migration_blocked:
+            todo_ok = False
+            todo_name += " (protected)"
         if self.todo_save_pending:
             todo_ok = False
             todo_name += " (unsaved)"
@@ -4604,7 +5379,7 @@ class TodoTimerApp:
             self.status_var.set("Start a timer before testing idle timeout.")
 
     def trigger_idle_timeout(self, idle_seconds: int) -> bool:
-        if self.idle_dialog_open:
+        if self.idle_dialog_open or self.legacy_file_blocked():
             return False
         running = self.store.running_items()
         if not running:
@@ -4618,6 +5393,13 @@ class TodoTimerApp:
         last_activity_at = max(
             item.timer_started_at, detected_at - timedelta(seconds=idle_seconds)
         )
+        if isinstance(self.store, SQLiteStore):
+            self.store.sessions.pause(
+                detected_at.astimezone(), last_activity=last_activity_at.astimezone(),
+            )
+            self.store.reload()
+            self.recover_sqlite_timer()
+            return True
         elapsed_to_last_activity = max(
             0,
             int((last_activity_at - item.timer_started_at).total_seconds()),
@@ -4655,6 +5437,8 @@ class TodoTimerApp:
     def _handle_idle_timer_choice(
         self, event: IdleTimerEvent, choice: str
     ) -> None:
+        if self.legacy_file_blocked():
+            return
         try:
             item = self.store.get_by_id(event.item_id)
         except KeyError:
@@ -4728,16 +5512,27 @@ class TodoTimerApp:
 
     def _tick(self) -> None:
         try:
+            if self.migration_blocked or (
+                self.config.sqlite_file and (
+                    not isinstance(self.store, SQLiteStore) or self.store.pending
+                    or self.config.pending_migration
+                )
+            ):
+                self.update_connection_status()
+                return
             new_day = self.roll_over_worked_today_if_date_changed()
             if new_day:
                 self.save_current_config()
             if self.root.grab_current() is None:
+                self.back_up_local_list()
+                self.check_for_external_todo_changes_if_due()
+                if self.migration_blocked:
+                    return
                 self._check_idle_timer()
                 self._check_running_task_check_in()
                 self._check_active_without_timer()
                 if self._closing:
                     return
-                self.check_for_external_todo_changes_if_due()
             running = self.store.running_items()
             sort_by_time = (
                 self.sort_mode == "worked" or self.column_sort_column in {"spent", "today"}
@@ -4758,7 +5553,9 @@ class TodoTimerApp:
             self.update_connection_status()
             if not rebuild:
                 self._update_idle_status()
-        except (OSError, ValueError) as exc:
+        except MigrationMarkerError as exc:
+            self.legacy_file_blocked(exc)
+        except (OSError, ValueError, sqlite3.Error) as exc:
             self.status_var.set(f"Could not update the task list. {exc}")
         finally:
             if not self._closing:
@@ -4766,7 +5563,7 @@ class TodoTimerApp:
 
     def ensure_file_loaded(self) -> None:
         if not self.store.path:
-            raise RuntimeError("Open or create a todo.txt file first.")
+            raise RuntimeError("Open or create a local list first.")
 
     def ensure_archive_file_loaded(self) -> str:
         archive_path = self.archive_path_var.get().strip()
@@ -4811,8 +5608,18 @@ class TodoTimerApp:
         return max(0, minutes)
 
     def save_close_state(self) -> None:
+        if self.migration_blocked:
+            return
         now = datetime.now()
         self.sync_config_from_state()
+        if self.config.sqlite_file:
+            self.config_store.save(self.config)
+            if (isinstance(self.store, SQLiteStore) and self.store.running_items()
+                    and not self.store.pending):
+                self.store.sessions.pause(now.astimezone())
+                self.store.reload()
+            self.back_up_local_list(final=True)
+            return
         running = self.store.running_items()
         for item in running:
             self.finish_worked_today_segment(item, now)
@@ -4830,7 +5637,7 @@ class TodoTimerApp:
             return
         try:
             self.save_close_state()
-        except OSError as exc:
+        except (OSError, ValueError, sqlite3.Error) as exc:
             if not messagebox.askyesno(
                 APP_TITLE,
                 f"Could not save settings.\n{exc}\n\nClose anyway?",
