@@ -6,6 +6,7 @@ from pathlib import Path
 from runpy import run_path
 import sqlite3
 from tempfile import TemporaryDirectory
+import threading
 import tkinter as tk
 from tkinter import font as tkfont
 import unittest
@@ -14,6 +15,7 @@ from unittest.mock import Mock, patch
 from todo_core import TodoStore, format_timestamp
 from todo_library import SQLiteStore, open_library
 from todo_report import report_tasks_in_range
+from todo_sync import exchange
 from todo_upgrade import copy_database
 
 App = run_path(str(Path(__file__).resolve().parents[1] / "todo_timer.pyw"))["TodoTimerApp"]
@@ -34,6 +36,15 @@ class DesktopFixture(unittest.TestCase):
         # Drain pending theme changes before the next test processes window events.
         resources.callback(root.update_idletasks)
         self.folder = Path(resources.enter_context(TemporaryDirectory()))
+        # These tests suppress Tk's after() queue. Wait for actual worker I/O
+        # before Windows removes the temporary list and its sync directory.
+        start = threading.Thread.start
+
+        def start_worker(thread):
+            start(thread)
+            resources.callback(thread.join)
+
+        resources.enter_context(patch.object(threading.Thread, "start", start_worker))
         resources.enter_context(patch("todo_core.ConfigStore._default_path",
                                       return_value=self.folder / "config.json"))
         resources.enter_context(patch.object(App, "local_list_folder", return_value=self.folder / "local"))
@@ -64,6 +75,73 @@ class SQLiteDesktopTest(DesktopFixture):
         self.addCleanup(dialogs.close)
         self.confirm_upgrade = dialogs.enter_context(patch("tkinter.messagebox.askokcancel", return_value=True))
         self.upgrade_notice = dialogs.enter_context(patch("tkinter.messagebox.showinfo"))
+
+    def test_second_computer_joins_replays_and_never_edits_backup(self):
+        todo = self.folder / "todo.txt"
+        todo.write_text("Task tid:t spent:900s\n")
+        self.app.upgrade_text_list(todo)
+        first = self.app.store
+        backup, = self.folder.glob("todo_backup_*.sqlite3")
+        before = backup.read_bytes()
+        first.sessions.adjust("t", 600, "On A", datetime.now().astimezone())
+        exchange(first.path, first.sessions.library_id, first.backup_journal)
+        config = self.app.config
+        config.sqlite_file = config.sqlite_library_id = ""
+        self.app.config_store.save(config)
+
+        def click_restore(dialog):
+            buttons = dialog.winfo_children()[0].winfo_children()[-1].winfo_children()
+            labels = {button.cget("text"): button for button in buttons}
+            self.assertIn("Choose backup...", labels)
+            labels["Restore latest backup"].invoke()
+
+        with patch.object(self.app.root, "wait_window", side_effect=click_restore), \
+                patch.object(App, "run_in_background", lambda self, work, done: done(work())):
+            app = self.restart()
+            self.assertEqual(app.store.get_by_id("t").time_spent_seconds, 1500)
+            joined = app.store.path
+            self.assertNotIn(joined, (first.path, backup))
+            self.assertIn("Folder sync", app.todo_status_var.get())
+            first.sessions.adjust("t", 120, "More", datetime.now().astimezone())
+            exchange(first.path, first.sessions.library_id, first.backup_journal)
+            app.file_menu.invoke("Sync now")
+            app = self.restart()
+            self.assertEqual(app.store.path, joined)
+            self.assertEqual(app.store.get_by_id("t").time_spent_seconds, 1620)
+            renamed = self.folder / "renamed.sqlite3"
+            renamed.write_bytes(before)
+            with patch("tkinter.messagebox.showerror") as error:
+                app.open_sqlite(renamed)
+            self.assertIn("Restore a backup", error.call_args.args[1])
+            self.assertEqual(app.store.path, joined)
+        self.assertEqual(backup.read_bytes(), before)
+
+    def test_join_cancel_before_backup_arrives_allows_reload(self):
+        todo = self.folder / "todo.txt"
+        todo.write_text("Task tid:t\n")
+        self.app.upgrade_text_list(todo)
+        snapshot, = self.folder.glob("todo_backup_*.sqlite3")
+        waiting = self.folder / "waiting"
+        snapshot.rename(waiting)
+        config = self.app.config
+        config.sqlite_file = config.sqlite_library_id = ""
+        self.app.config_store.save(config)
+
+        def cancel(dialog):
+            buttons = dialog.winfo_children()[0].winfo_children()[-1].winfo_children()
+            self.assertNotIn("Restore latest backup", [b.cget("text") for b in buttons])
+            dialog.destroy()
+
+        with patch.object(self.app.root, "wait_window", side_effect=cancel):
+            app = self.restart()
+        self.assertFalse(app.config_store.load().sqlite_file)
+        self.assertFalse(app.store.items)
+        waiting.rename(snapshot)
+        with patch.object(app.root, "wait_window", side_effect=lambda dialog: dialog._finish("latest")), \
+                patch.object(App, "run_in_background", lambda self, work, done: done(work())):
+            app.file_menu.invoke("Reload")
+        self.assertTrue(app.tree.exists("t"))
+        self.confirm_upgrade.assert_called_once()
 
     def test_existing_local_list_ignores_pilot_settings_and_preserves_close_decision(self):
         app = self.app
@@ -540,7 +618,7 @@ class SQLiteDesktopTest(DesktopFixture):
         self.assertFalse(app.config.pending_migration)
         self.assertEqual(app.store.archived_items()[0].id, "done")
         snapshot, = self.folder.glob("work_backup_*.sqlite3")
-        self.assertRegex(snapshot.name, r"^work_backup_\d{4}(_\d{2}){5}\.sqlite3$")
+        self.assertRegex(snapshot.name, r"^work_backup_[a-f0-9]{12}_\d{4}(_\d{2}){5}\.sqlite3$")
         self.assertEqual(open_library(snapshot).archived_items()[0].id, "done")
         app.stop_running_timer()
         app.quick_add_var.set("SQLite only tid:new")

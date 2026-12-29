@@ -45,6 +45,7 @@ from todo_core import (
 )
 from todo_report import generate_openai_report, report_tasks_in_range
 from todo_library import SQLiteStore, mark_converted_list, open_library
+from todo_sync import Backup, exchange, find_backup, join_list, read_marker
 from todo_upgrade import _file_digest, check_import_source, copy_database, promote_upgrade, stage_upgrade
 
 APP_TITLE = "TodoTimerTXT"
@@ -447,6 +448,44 @@ def close_modal_dialog(dialog: tk.Toplevel) -> None:
     except tk.TclError:
         pass
     dialog.destroy()
+
+
+class JoinListDialog(tk.Toplevel):
+    """Confirm a verified local replica without asking for a database location."""
+
+    def __init__(self, master: tk.Misc, backup: Backup | None, detail: str):
+        super().__init__(master)
+        self.title("Set up this computer")
+        self.transient(master)
+        self.result = None
+        body = ttk.Frame(self, padding=16)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text="This list was already upgraded.", font="TkHeadingFont").pack(anchor="w")
+        if backup:
+            detail = (f"{backup.path.name}\n{backup.modified:%Y-%m-%d %H:%M:%S}  |  "
+                      f"{backup.tasks} tasks  |  {backup.archived} archived")
+        ttk.Label(body, text=detail, wraplength=480).pack(anchor="w", pady=12)
+        ttk.Label(body, wraplength=480, text=(
+            "Restore a local copy and sync tasks and recorded time through the original folder. "
+            "Timers stay on the computer where they started. Only join a folder you trust."
+        )).pack(anchor="w")
+        buttons = ttk.Frame(body)
+        buttons.pack(anchor="e", pady=(16, 0))
+        cancel = ttk.Button(buttons, text="Cancel", command=lambda: close_modal_dialog(self))
+        cancel.pack(side="right")
+        ttk.Button(buttons, text="Choose backup...", command=lambda: self._finish("choose")).pack(
+            side="right", padx=8)
+        focus = cancel
+        if backup:
+            focus = ttk.Button(buttons, text="Restore latest backup",
+                               command=lambda: self._finish("latest"))
+            focus.pack(side="right")
+        self.bind("<Escape>", lambda event: close_modal_dialog(self))
+        activate_modal_dialog(self, master, focus_widget=focus, min_width=500)
+
+    def _finish(self, result: str) -> None:
+        self.result = result
+        close_modal_dialog(self)
 
 
 class UpdateSourceDialog(tk.Toplevel):
@@ -1769,6 +1808,7 @@ class TodoTimerApp:
         self.active_without_timer_prompt_shown = False
         self.external_todo_change_prompt_open = False
         self.checking_originals = False
+        self.syncing_store = None
         self.legacy_review = ""
         self.next_external_todo_check_at = (
             datetime.now() + timedelta(seconds=EXTERNAL_TODO_CHECK_SECONDS)
@@ -1938,6 +1978,7 @@ class TodoTimerApp:
             command=lambda: self.choose_sqlite("open"),
         )
         file_menu.add_command(label="Import todo.txt...", command=self.upgrade_text_list)
+        file_menu.add_command(label="Sync now", command=self.sync_folder)
         file_menu.add_command(
             label="Reload",
             accelerator=shortcut_label("reload_file"),
@@ -2429,6 +2470,11 @@ class TodoTimerApp:
         )
         self.legacy_review_button.grid(row=0, column=3, padx=(10, 0))
         self.legacy_review_button.grid_remove()
+        self.conflict_button = ttk.Button(
+            connection_frame, text="Review descriptions", command=self.review_descriptions,
+        )
+        self.conflict_button.grid(row=0, column=4, padx=(10, 0))
+        self.conflict_button.grid_remove()
 
     def layout_session(self, event: tk.Event) -> None:
         # At large text sizes, put the actions beside the detail line to leave room for the title.
@@ -2937,6 +2983,75 @@ class TodoTimerApp:
         self.accept_current_todo_file_as_baseline()
         return True
 
+    def sync_folder(self) -> None:
+        """Exchange files off the UI thread and replay into the still-open local list."""
+        store = self.store
+        if (not isinstance(store, SQLiteStore) or not store.backup_journal
+                or self.syncing_store is store or store.pending or self.config.pending_migration):
+            return
+        self.syncing_store = store
+
+        def finished(result):
+            if self.syncing_store is store:
+                self.syncing_store = None
+            if self.store is not store or self._closing:
+                return
+            try:
+                if isinstance(result, Exception):
+                    raise result
+                store.sync_error = ""
+                if result:
+                    waiting = store.receive_changes(result)
+                    if waiting:
+                        store.sync_error = "Waiting for earlier changes to reach this folder."
+                    self.last_stopped = self.deleted_task = None
+                    self.undo_button.grid_remove()
+                    self.refresh_tree()
+                    self.status_var.set("Folder changes received." if not waiting else store.sync_error)
+            except (OSError, ValueError, sqlite3.Error, KeyError, IndexError, TypeError,
+                    OverflowError, AttributeError, RecursionError) as exc:
+                store.sync_error = str(exc)
+                self.status_var.set(f"Saved locally. Folder sync paused: {exc}")
+            self.update_connection_status()
+
+        self.run_in_background(
+            lambda: exchange(store.path, store.sessions.library_id, store.backup_journal), finished,
+        )
+
+    def review_descriptions(self) -> None:
+        """Show all competing task descriptions together for one explicit resolution."""
+        store = self.store
+        for task, versions in list(store.conflicts.items()):
+            dialog = tk.Toplevel(self.root)
+            dialog.title("Review task descriptions")
+            dialog.transient(self.root)
+            ttk.Label(dialog, text="Edit these versions into one task description:").pack(
+                anchor="w", padx=12, pady=10)
+            editor = tk.Text(dialog, height=8, width=68, wrap="word")
+            editor.pack(fill="both", expand=True, padx=12)
+            editor.insert("1.0", "\n\n".join(versions))
+            answer = tk.StringVar(dialog)
+            buttons = ttk.Frame(dialog)
+            buttons.pack(anchor="e", padx=12, pady=10)
+            ttk.Button(buttons, text="Later", command=lambda: close_modal_dialog(dialog)).pack(side="left")
+
+            def save():
+                answer.set(editor.get("1.0", "end").strip())
+                close_modal_dialog(dialog)
+
+            ttk.Button(buttons, text="Save description", command=save).pack(side="left", padx=(8, 0))
+            activate_modal_dialog(dialog, self.root, focus_widget=editor, min_width=460)
+            self.root.wait_window(dialog)
+            if not answer.get() or self.store is not store:
+                break
+            try:
+                store.resolve_description(task, answer.get())
+            except (ValueError, sqlite3.Error) as exc:
+                messagebox.showerror(APP_TITLE, str(exc), parent=self.root)
+                break
+            self.refresh_tree()
+        self.update_connection_status()
+
     def check_for_external_todo_changes_if_due(self) -> None:
         """Check active text edits or warn about edits to retired files without importing them."""
         if (
@@ -2954,6 +3069,7 @@ class TodoTimerApp:
         if isinstance(self.store, SQLiteStore):
             store = self.store
             journal = store.backup_journal
+            self.sync_folder()
             if not journal or not self.config.last_file:
                 return
             paths = {"todo": self.config.last_file, "archive": self.config.archive_file}
@@ -3539,9 +3655,10 @@ class TodoTimerApp:
             if not messagebox.askokcancel(
                 "Upgrade task list",
                 "TodoTimerTXT will upgrade your database from text to SQLite.\n\n"
-                f"{notice}{names} will stay unchanged. New work stays on this computer.\n\n"
-                f"A backup will be saved beside {source.name}. Anyone with access to that "
-                "folder can read it.",
+                f"{notice}{names} will stay unchanged. Your live list stays on this computer.\n\n"
+                f"Backups and sync files will be saved beside {source.name}. Only use a trusted "
+                "folder. Anyone with access can read your list or change it on synced computers. "
+                "If another computer already upgraded, wait for the folder to sync first.",
                 parent=self.root,
             ):
                 if saved_list:
@@ -3561,8 +3678,13 @@ class TodoTimerApp:
                               pending_migration=proof["attempt"])
             self.config_store.save(pending)
         except MigrationMarkerError as exc:
-            messagebox.showwarning(APP_TITLE, f"{exc}\n\nOpen the existing local list instead.",
-                                   parent=self.root)
+            try:
+                if exc.path != source:
+                    raise TodoFormatError("Check the original task and archive files.")
+                self.join_upgraded_list(source, settings)
+            except (ValueError, OSError, sqlite3.Error, KeyError, TypeError) as error:
+                self.status_var.set("List protected. Check the folder and reload.")
+                messagebox.showwarning(APP_TITLE, f"{exc}\n\n{error}", parent=self.root)
             return
         except (OSError, ValueError, sqlite3.Error, KeyError, TypeError) as exc:
             retry = "Reload" if saved_list else "Import todo.txt"
@@ -3578,6 +3700,43 @@ class TodoTimerApp:
         self.archive_path_var.set("")
         self.open_sqlite(path)
 
+    def join_upgraded_list(self, source: Path, settings: AppConfig) -> None:
+        """Offer a verified backup when this computer sees an existing marker.
+
+        Args:
+            source: Absolute path of the protected text list.
+            settings: This computer's source and archive paths and UI choices.
+        """
+        marker = read_marker(source)
+        if isinstance(self.store, SQLiteStore) and self.store.sessions.library_id == marker["library_id"]:
+            self.status_var.set("This list is already open on this computer.")
+            return
+        try:
+            backup = find_backup(source)
+            detail = ""
+        except TodoFormatError as exc:
+            backup, detail = None, str(exc)
+        self.status_var.set("List already upgraded. Use File > Reload after the folder syncs.")
+        dialog = JoinListDialog(self.root, backup, detail)
+        self.root.wait_window(dialog)
+        if not dialog.result:
+            return
+        if dialog.result == "choose":
+            selected = filedialog.askopenfilename(
+                title="Choose a backup of this list", initialdir=str(source.parent),
+                filetypes=[("TodoTimerTXT backup", "*.sqlite3")], parent=self.root,
+            )
+            if not selected:
+                return
+            backup = find_backup(source, Path(selected))
+        stamp = datetime.now().strftime("%Y_%m_%d_%H_%M_%S")
+        destination = self.local_list_folder() / f"joined_{uuid.uuid4().hex[:8]}_{stamp}.sqlite3"
+        join_list(source, backup, destination, settings.archive_file)
+        self.open_sqlite(destination, settings=settings)
+        if self.store.path == destination:
+            self.status_var.set("List restored on this computer. Folder sync enabled.")
+            self.sync_folder()
+
     def back_up_local_list(self, *, final: bool = False) -> Path | None:
         """Report snapshot failures separately from saving the user's local work.
 
@@ -3589,9 +3748,19 @@ class TodoTimerApp:
         """
         if not isinstance(self.store, SQLiteStore):
             return
+        sync_failure = ""
+        if final and self.store.backup_journal:
+            try:
+                exchange(self.store.path, self.store.sessions.library_id,
+                         self.store.backup_journal, send_only=True)
+            except (OSError, ValueError, sqlite3.Error, KeyError, TypeError) as exc:
+                sync_failure = self.store.sync_error = str(exc)
         try:
             retrying = self.store.backup_error
             backup = self.store.back_up_changes(datetime.now(), final=final)
+            if sync_failure:
+                messagebox.showwarning(APP_TITLE, "Changes saved locally. Folder sync will retry "
+                                       f"when this list reopens.\n\n{sync_failure}", parent=self.root)
             if retrying and not self.store.backup_error:
                 self.status_var.set("Automatic backup succeeded.")
             return backup
@@ -3626,7 +3795,7 @@ class TodoTimerApp:
                 try:
                     stamp = datetime.now().strftime("%Y_%m_%d_%H_%M_%S")
                     path = Path(folder) / f"{self.store.path.stem}_backup_{stamp}.sqlite3"
-                    copy_database(self.store.path, path)
+                    copy_database(self.store.path, path, sync_snapshot=bool(self.store.backup_journal))
                     self.status_var.set(f"Backup saved to {path}")
                 except (OSError, ValueError, sqlite3.Error) as exc:
                     messagebox.showerror(APP_TITLE, f"Could not back up list.\n{exc}", parent=self.root)
@@ -3673,28 +3842,33 @@ class TodoTimerApp:
             return
         self.open_sqlite(Path(path), action=action)
 
-    def open_sqlite(self, path: Path, *, action: str = "open", startup: bool = False) -> None:
+    def open_sqlite(self, path: Path, *, action: str = "open", startup: bool = False,
+                    settings: AppConfig | None = None) -> None:
         """Activate a verified database without falling back to the previous text list.
 
         Args:
             path: Local desktop library path.
             action: Open an existing library or create a new one.
             startup: Require the remembered identity and defer recovery until Tk is visible.
+            settings: Locally selected paths for a newly joined list.
         """
         path = path.absolute()
         same = str(path) == self.config.sqlite_file
         try:
+            if re.search(r"_backup_(?:[0-9a-f]+_)*\d{4}(?:_\d\d){5}\.sqlite3$", path.name, re.I):
+                raise TodoFormatError("This is a backup. Import the original todo.txt to sync "
+                                      "or use File > Restore a backup for a separate copy.")
             if action == "new" and same:
                 raise TodoFormatError("Choose a new name or restore the missing list from backup.")
             resuming = same and bool(self.config.pending_migration)
             if resuming:
                 promote_upgrade(path, expected_attempt=self.config.pending_migration)
             library = open_library(
-                path, create=action == "new",
+                path, create=action == "new", desktop=True,
                 expected_id=self.config.sqlite_library_id if same else "",
             )
             updated = replace(
-                self.config, sqlite_file=str(path), sqlite_library_id=library.sessions.library_id,
+                settings or self.config, sqlite_file=str(path), sqlite_library_id=library.sessions.library_id,
                 pending_migration="",
             )
             if resuming:
@@ -4936,11 +5110,17 @@ class TodoTimerApp:
         )
         library = isinstance(self.store, SQLiteStore)
         sqlite_mode = bool(self.config.sqlite_file) or self.store.path is None
-        mode = (sqlite_mode, library)
+        linked = library and bool(self.store.backup_journal)
+        mode = (sqlite_mode, library, linked)
+        if linked and self.store.conflicts:
+            self.conflict_button.grid()
+        else:
+            self.conflict_button.grid_remove()
         if mode != self.storage_menu_state:
             self.storage_menu_state = mode
             self.tree.configure(displaycolumns=TREE_COLUMNS if sqlite_mode else TEXT_COLUMNS)
             self.file_menu.entryconfigure("Back up local list...", state="normal" if library else "disabled")
+            self.file_menu.entryconfigure("Sync now", state="normal" if linked else "disabled")
             self.todo_status_label.configure(cursor="" if sqlite_mode else "hand2")
             if sqlite_mode:
                 self.archive_status_label.grid_remove()
@@ -4959,8 +5139,13 @@ class TodoTimerApp:
                 self.todo_status_var.set("! Local list: backup failed")
                 self.todo_status_tooltip.set_text(f"{path}\nBackup failed: {self.store.backup_error}")
                 self.todo_status_label.configure(foreground="#8a6d00")
+            elif ready and self.store.sync_error:
+                self.todo_status_var.set("! Local list: sync paused")
+                self.todo_status_tooltip.set_text(f"{path}\n{self.store.sync_error}")
+                self.todo_status_label.configure(foreground="#8a6d00")
             else:
-                self.todo_status_var.set("✓ Local list" if ready else "! Local list unavailable")
+                label = "✓ Local list | Folder sync" if linked else "✓ Local list"
+                self.todo_status_var.set(label if ready else "! Local list unavailable")
                 self.todo_status_tooltip.set_text(str(path))
                 self.todo_status_label.configure(foreground="#526270" if ready else "#8a6d00")
             return
